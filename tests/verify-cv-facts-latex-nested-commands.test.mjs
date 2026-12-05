@@ -88,3 +88,21 @@ try {
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
+
+// A length argument is layout. Unwrapped as text, the number of
+// `\needspace{6\baselineskip}` ran into the next `\section{Projects}` and
+// blocked a truthful CV on the invented metric "6 projects".
+{
+  const text = stripMarkup([
+    '\\begin{document}',
+    '\\needspace{6\\baselineskip}',
+    '\\section{Projects}',
+    '\\vspace{-7pt}',
+    '\\end{document}',
+  ].join('\n'));
+  if (!/\d\s*Projects/.test(text) && /Projects/.test(text)) {
+    pass('a length argument does not join the next heading');
+  } else {
+    fail(`length leaked into text or heading lost: ${JSON.stringify(text)}`);
+  }
+}

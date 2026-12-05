@@ -739,13 +739,21 @@ const LATEX_COMMAND_RE = /\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{([^}]*)\})?/g;
  * pass then removes what remains: commands with no argument, and arguments
  * holding bare braces, exactly as before.
  */
+// An argument that is only a length: `6\baselineskip`, `-7pt`, `0.5\textwidth`.
+const LATEX_LENGTH_ARG_RE = /^\s*[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:pt|em|ex|cm|mm|in|bp|pc|sp|dd|cc|mu|\s*\\[a-zA-Z]+)\s*$/;
+
+// A length is layout, not text. Kept, the number of `\needspace{6\baselineskip}`
+// ran into the next `\section{Projects}` and read as the metric "6 projects".
+const keepLatexArgument = (_command, argument = '') =>
+  LATEX_LENGTH_ARG_RE.test(argument) ? ' ' : ` ${argument} `;
+
 function unwrapLatexCommands(text) {
   let previous;
   do {
     previous = text;
-    text = text.replace(LATEX_INNERMOST_COMMAND_RE, ' $1 ');
+    text = text.replace(LATEX_INNERMOST_COMMAND_RE, keepLatexArgument);
   } while (text !== previous);
-  return text.replace(LATEX_COMMAND_RE, ' $1 ');
+  return text.replace(LATEX_COMMAND_RE, keepLatexArgument);
 }
 
 /** Remove HTML, basic LaTeX commands, and excess whitespace from document text. */
@@ -1627,7 +1635,14 @@ export function skillToolClaims(text) {
     }
   }
   for (const match of raw.matchAll(LATEX_SKILL_ROW_RE)) {
-    pushSkillTokens(claims, seen, plainLatexSkillText(match[1]));
+    const rowText = plainLatexSkillText(match[1]);
+    // build-cv-latex.mjs escapes skill items, so a command left after the
+    // wrappers are unwrapped is template markup that happens to share the row
+    // shape, such as a name line "{\fontsize{28}{30}\selectfont{Name}}\\[6pt]".
+    // Read as a skill, the whole command string blocked every CV from that
+    // template as an unsourced tool.
+    if (/\\[a-zA-Z]/.test(rowText)) continue;
+    pushSkillTokens(claims, seen, rowText);
   }
   return claims;
 }

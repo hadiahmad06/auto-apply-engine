@@ -126,6 +126,21 @@ test('a formatted tool name on a LaTeX skills row still blocks', () => {
   assert.equal(result.unsupportedFacts.some((fact) => fact.kind === 'tool' && fact.value === 'kubernetes'), true);
 });
 
+test('a styled LaTeX name line is not read as a skills row', () => {
+  const tex = [
+    '\\documentclass{article}',
+    '\\begin{document}',
+    '\\begin{center}',
+    '  {\\fontsize{28}{30}\\selectfont\\scshape\\textls[40]{Fixture Person}}\\\\[6pt]',
+    '\\end{center}',
+    '\\textbf{Writing}{: }{status notes, agendas} \\\\',
+    '\\end{document}',
+  ].join('\n');
+  const result = verifyFacts(tex, options);
+  assert.deepEqual(result.unsupportedFacts.filter((fact) => fact.kind === 'tool'), []);
+  assert.equal(result.verdict, 'pass');
+});
+
 test('an unsourced tool on a LaTeX skills line blocks', () => {
   const tex = [
     '\\documentclass{article}',
