@@ -1,0 +1,13 @@
+{
+  "id": "simplify",
+  "name": "Simplify Internships",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "description": "Internship roles from the public SimplifyJobs GitHub lists, linking straight to each employer's own application page.",
+  "hooks": ["provider"],
+  "requiredEnv": [],
+  "allowedHosts": ["raw.githubusercontent.com"],
+  "skill": "skill.md",
+  "humanInTheLoop": true,
+  "homepage": "https://github.com/SimplifyJobs/Summer2027-Internships"
+}
