@@ -1,0 +1,163 @@
+% ---------------------------------------------------------------------
+% Libertinus Classic: a one-page resume design, as a career-ops template.
+% Ported from ai-job-search templates/cv/libertinus-classic/template.tex.
+% Selected by cv.template in config/profile.yml. User layer: never auto-updated.
+%
+% build-cv-latex.mjs emits \resumeSubheading, \resumeProjectHeading and
+% \resumeItem. They are mapped here onto the original \entry and \subentry look,
+% so the stock pipeline and its fact gate run unchanged.
+%
+% Project payload convention, carried in the `context` field:
+%   "Tech, Tech | Personal Project // One-line italic description"
+% Everything before // sits on the title line. Everything after is the subline.
+% ---------------------------------------------------------------------
+\documentclass[10pt,{{PAPER}}]{article}
+
+\usepackage[{{PAPER}},margin=0.5in]{geometry}
+\pagestyle{empty}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{libertinus}
+\usepackage[final,tracking=true,letterspace=30]{microtype}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{calc}
+\usepackage{needspace}
+\definecolor{linkblue}{HTML}{0563C1}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{
+  colorlinks=true,
+  urlcolor=linkblue,
+  pdftitle={{{NAME}} -- Resume},
+  pdfauthor={{{NAME}}},
+}
+% Gives ATS parsers a clean text layer. No visual change.
+\input{glyphtounicode}
+\pdfgentounicode=1
+
+% Base body size: 10.5pt on 12.6pt leading. The one lever for global density.
+\renewcommand{\normalsize}{\fontsize{10.5}{12.6}\selectfont}
+\AtBeginDocument{\normalsize}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0pt}
+\raggedbottom
+\raggedright
+\frenchspacing
+
+% Section headings: spaced capitals above a thin rule
+\titleformat{\section}
+  {\fontsize{12.5}{14}\selectfont\lsstyle}
+  {}{0pt}{\MakeUppercase}[\vspace{-7pt}\rule{\textwidth}{0.5pt}]
+\titlespacing*{\section}{0pt}{8pt}{3pt}
+
+% Original entry macros
+\let\origtextbf\textbf
+\newcommand{\entrytitle}[1]{\origtextbf{\textsc{#1}}}
+\newcommand{\entry}[2]{\par\noindent{#1}\hfill{#2}\par}
+\newcommand{\subentry}[2]{\par\noindent\textit{#1}\hfill\textit{#2}\par}
+\newcommand{\subline}[1]{\par\noindent\textit{#1}\par}
+\newcommand{\entrygap}{\vspace{3pt}}
+
+\setlist[itemize]{
+  label=\raisebox{0.25ex}{\scriptsize$\bullet$},
+  leftmargin=1.1em,
+  labelsep=0.45em,
+  itemsep=0pt,
+  parsep=0pt,
+  topsep=1pt,
+  partopsep=0pt,
+}
+
+% Spacing between entries: a gap before every entry except the first in a section
+\newif\ifentryfirst
+\newcommand{\resumeSubHeadingListStart}{\entryfirsttrue}
+\newcommand{\resumeSubHeadingListEnd}{}
+\newcommand{\entrygapauto}{\ifentryfirst\entryfirstfalse\else\entrygap\fi}
+
+% Bullet lists open on the first item, so a role with no bullets renders cleanly
+\newif\ifresumelistopen
+\newcommand{\resumeItemListStart}{\resumelistopenfalse}
+\newcommand{\resumeItem}[1]{\ifresumelistopen\else\begin{itemize}\resumelistopentrue\fi\item {#1}}
+\newcommand{\resumeItemListEnd}{\ifresumelistopen\end{itemize}\fi}
+
+% Education: {institution}{location}{degree}{dates}
+\newcommand{\resumeSubheading}[4]{%
+  \entrygapauto\needspace{4\baselineskip}%
+  \entry{\entrytitle{#1}}{#2}%
+  \subentry{#3}{#4}%
+  \textbf{University Honors Program \,|\, Dean's List \,|\, 3.7 Technical GPA}\par}
+
+% Projects: {name and context}{dates}, splitting the context at //
+% A project `url` in the payload (https://domain, no trailing slash) prints as the
+% bold blue link slot at the end of the title line, the name itself stays plain.
+\let\orighref\href
+\def\pendingsubline{}
+\def\pendinglink{}
+\def\projectcontext#1{\splitcontext#1////\relax}
+\def\splitcontext#1//#2//#3\relax{\textit{#1}\gdef\pendingsubline{#2}}
+\def\projecthref#1#2{\gdef\pendinglink{#1}#2}
+\def\stripscheme#1//#2\relax{#2}
+\newcommand{\printpendinglink}{%
+  \ifx\pendinglink\empty\else\ \origtextbf{|}\ \origtextbf{\orighref{\pendinglink}{\expandafter\stripscheme\pendinglink\relax}}\fi}
+\newcommand{\resumeProjectHeading}[2]{%
+  \entrygapauto\needspace{5\baselineskip}%
+  \par\noindent{\let\textbf\entrytitle\let\emph\projectcontext\let\href\projecthref#1\printpendinglink}\hfill{\textit{#2}}\par
+  \ifx\pendingsubline\empty\else\subline{\ignorespaces\pendingsubline}\fi
+  \gdef\pendingsubline{}\gdef\pendinglink{}}
+
+\begin{document}
+
+\begin{center}
+  {\fontsize{28}{30}\selectfont\scshape\textls[40]{{{NAME}}}}\\[6pt]
+  \href{{{EMAIL_URL}}}{{{EMAIL_DISPLAY}}}
+  \,|\, {{CONTACT_LINE}}
+  \,|\, \href{{{LINKEDIN_URL}}}{{{LINKEDIN_DISPLAY}}}
+  \,|\, \href{{{GITHUB_URL}}}{{{GITHUB_DISPLAY}}}
+\end{center}
+\vspace{-4pt}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%  Education  %%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Education}
+\begingroup
+\renewcommand{\resumeItemListStart}{}
+\renewcommand{\resumeItemListEnd}{}
+\renewcommand{\resumeItem}[1]{\textbf{Relevant }#1\par}
+\resumeSubHeadingListStart
+{{EDUCATION}}
+\resumeSubHeadingListEnd
+\endgroup
+% Add your own lines here, e.g. \textbf{Awards:} ...\par
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%  PROJECTS  %%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\needspace{6\baselineskip}
+\section{Projects}
+\resumeSubHeadingListStart
+{{PROJECTS}}
+\resumeSubHeadingListEnd
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%  Experience  %%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\needspace{6\baselineskip}
+\section{Professional Experience}
+% Experience: {company}{dates}{role}{location}, with the role on the title line
+\renewcommand{\resumeSubheading}[4]{%
+  \entrygapauto\needspace{3\baselineskip}%
+  \entry{\entrytitle{#3}}{#4}%
+  \subentry{#1}{#2}}
+\resumeSubHeadingListStart
+{{EXPERIENCE}}
+\resumeSubHeadingListEnd
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%  Technical Skills  %%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\needspace{6\baselineskip}
+\section{Technical Skills}
+\begingroup
+\let\textbf\entrytitle
+{{SKILLS}}
+\endgroup
+
+%%%%  END  %%%%
+
+\end{document}

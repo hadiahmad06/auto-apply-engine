@@ -1,0 +1,372 @@
+# Answers /auto-apply may give on application forms. Yours to edit, never auto-updated.
+#
+# A form question that matches no rule below is NOT guessed. The application
+# stops, stays queued, and the question shows up in /queue show.
+#
+#   id:      name written to the answer log
+#   q:       regex tested against the question text (case-insensitive)
+#   not:     regex that disqualifies the rule (optional)
+#   answer:  text for free-text fields
+#   choose:  regexes for multiple-choice fields, tried in order. A regex only
+#            counts if it matches exactly one option, otherwise the next is tried.
+#   search:  text to type into a searchable dropdown (optional)
+#   optional: true also fills the field when the form doesn't require it
+#   tick:    true ticks a single required checkbox
+#   only_company: regex; the rule applies only to postings from that company
+#   source:  where the fact comes from, copied into the answer log
+#
+# {portfolio} becomes <your site> for hardware roles, <your site> for software
+# roles and <your site> for mixed or unclear ones, judged from the job title.
+
+rules:
+  # ── Identity ────────────────────────────────────────────────────────────────
+  - id: first_name
+    q: '^(legal |preferred )?first name|^given name'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: last_name
+    q: '^(legal )?(last|family) name|^surname'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: full_name
+    q: '^(full )?(legal )?name$|^your (full )?name$|^full (legal )?name'
+    not: 'native language'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: email
+    q: '^(your )?e-?mail'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: phone
+    q: '^(your )?(phone|mobile|telephone|cell)'
+    not: 'sms|whatsapp|text message'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: country
+    q: '^country( of residence)?$'
+    answer: '<fill in>'
+    search: '<fill in>'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: location
+    q: '^(current )?location|^current city|^where are you (currently )?(located|based)|^city$'
+    not: 'preference|prefer|which location|applying'
+    answer: '<fill in>'
+    search: '<fill in>'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: linkedin
+    q: 'linkedin'
+    not: 'how did you|hear about|find'
+    answer: '<fill in>'
+    optional: true
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: website
+    q: '^(personal )?(website|portfolio)|^other website|portfolio (url|link)|^websites?\b'
+    answer: '<fill in>'
+    optional: true
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: portfolio_included
+    q: 'included (a|your) portfolio|(attached|provided|submitted|including) (a|your) portfolio|do you have a portfolio'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: github
+    q: '^github'
+    answer: '<fill in>'
+    optional: true
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: current_company
+    q: '^current (company|employer|organi[sz]ation)'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: current_title
+    q: '^current (job )?title'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+
+  # ── Education ───────────────────────────────────────────────────────────────
+  - id: school
+    q: '^school\b|^university$|^college( or university)?$|what (school|university|college) do you|which (school|university)|^institution'
+    answer: '<fill in>'
+    search: '<fill in>'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: degree_pursuing
+    q: 'what degree and field|degree.*currently pursuing|^degree\b'
+    not: 'highest|obtained|completed'
+    answer: '<fill in>'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: major
+    q: '^discipline$|^major\b|^field of study|what is your major'
+    answer: '<fill in>'
+    search: '<fill in>'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: graduation
+    q: '(anticipated|expected|estimated)?\s*graduation (month|date|year)|anticipated graduation|expected graduation|expected month and year of graduation|when (do|will) you (expect to )?graduate'
+    answer: '<fill in>'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: graduation_doordash
+    q: 'anticipated graduation date'
+    only_company: 'doordash'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: education_end_month
+    q: '^end date( month| \(month\))'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: education_end_year
+    q: '^end date( year| \(year\))'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: education_start_year
+    q: '^start date year'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: education_start_month
+    q: '^start date( month| \(month\))'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: degree_start_mmyyyy
+    q: '(begin|began|start|started|enroll).{0,40}(degree|program|school|universit|college).*mm/yyyy'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: degree_start
+    q: '(begin|began|start|started|enroll(ed)?).{0,40}(degree|program|school|universit|college)'
+    not: 'internship|work|available'
+    answer: '<fill in>'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: class_year_fall_2027
+    q: '(entering|in|during|for) (the )?fall (of )?2027|(class|academic) (year|standing).{0,30}(entering|next|upcoming)'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: academic_year_current
+    q: '(current|present).{0,20}(academic|class|school) ?(year|standing|level)|^(academic|class) (year|standing|level)|year in school|class standing|what year are you'
+    not: 'fall 2027|entering|next|upcoming|graduat'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: enrolled_graduate_no
+    q: 'enrolled.*(master|ph\.?d|doctoral)'
+    not: 'undergraduate'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: enrolled
+    q: 'currently (enrolled|a student|pursuing a)|are you (a )?current(ly)? (student|enrolled)|will you be enrolled'
+    not: 'master|ph\.?d|doctoral'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+
+  # ── Stated by you ────────────────────────────────────────────
+  - id: age_18
+    q: '18 (years|or older)|at least 18|age of 18|legal (working )?age|age of majority'
+    not: 'under 18|younger than'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: essential_functions
+    q: 'essential functions'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: overtime
+    q: 'overtime'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: clearance_none
+    q: 'clearance'
+    not: 'willing|able to (obtain|get)|eligib|obtain|acquire|apply for|sponsor'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: preferred_office
+    q: 'which (of our )?office|office location|preferred (work )?location|location preference|which location|work from/relocate'
+    not: 'commut|remote'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: certify_truthful
+    q: '(certify|attest|confirm|affirm|declare|acknowledge).{0,160}(true|accurate|complete|correct|current)'
+    choose: ['<fill in>']
+    tick: true
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+
+  # ── Work authorization (stated by you) ───────────────────────
+  - id: authorized_without_sponsorship
+    q: '(authori[sz]ed|eligible).*without.*sponsor'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: sponsorship
+    q: '(require|need).*sponsor|sponsor.*(require|need)'
+    not: 'without'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: work_authorization
+    q: 'authori[sz]ed to work|legally (authori[sz]ed|eligible)|eligible to work|right to work|work authori[sz]ation'
+    not: 'sponsor|canada|united kingdom|\buk\b|europe|india|outside'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: us_person_export
+    q: 'export|\bitar\b|u\.?s\.? person|u\.?s\.? citizen|citizenship status|citizen of the united states'
+    not: 'licen[cs]e|embargo|\biran\b|\bcuba\b|sanction|other countr|additional citizen|\bdual\b|\bformer\b|deemed export|clearance|^itar requirements$'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+
+  - id: us_person_by_option
+    q: 'export|\bitar\b|u\.?s\.? person'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: meets_us_person_requirement
+    q: 'must be a u\.?s\.? (person|citizen)'
+    not: 'embargo|deemed export|clearance'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: visa_type_not_applicable
+    q: 'what type of visa|visa (type|status)'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: foreign_person_no
+    q: 'are you a foreign person'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+
+  # ── Logistics ───────────────────────────────────────────────────────────────
+  - id: relocate
+    q: 'willing to relocate|open to relocat'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: onsite_internship
+    q: '(willing|able|can you).*(on-?site|in-?person).*(internship|weeks)'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: heard_about
+    q: 'how did you (first )?(hear|find|learn)|where did you (hear|find|see)|^source$'
+    answer: '<fill in>'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: referred
+    q: 'were you referred|referred by|employee referral|did .* refer you'
+    not: 'please (enter|specify|provide)'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: previously_employed
+    q: '(have you|did you)( ever| previously)? (worked|been employed|been an employee)|previous(ly)? (worked|employed)'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    guard_company: true
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: no_internship_yet
+    q: 'previously completed.*internship|completed at least .*internship'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: internship_term
+    q: 'what timeframe are you looking|spring co-?op, summer internship, or both|which (term|semester|season)'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: languages
+    q: '^language skill'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: marketing_no
+    q: '\bsms\b|whatsapp|text messages|newsletter|marketing|talent (community|network)|future (job )?(opportunit|opening)'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: only_location_offered
+    q: 'location preference|which location|preferred location|top location'
+    only_option: true
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: acknowledgement
+    q: 'acknowledge|privacy (notice|policy)|i certify|hereby certify|i attest|i understand|i agree|^terms'
+    not: 'unpaid|drug|background check|clearance|non-?compete|arbitration|notetaker|record|transcri|contact you|obligations'
+    choose: ['<fill in>']
+    tick: true
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: technical_project
+    q: 'tell us about a technical project'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+
+  # ── Demographics: only when required, and only by declining ─────────────────
+  - id: demographic_decline
+    q: '^(gender|race|ethnicity)|hispanic|latin[oax]|veteran|disability|transgender|sexual orientation|pronouns'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+
+  # ── Stated by you ────────────────────────────────────────────
+  - id: gpa
+    q: '\bgpa\b|grade point average'
+    not: 'technical|major gpa|minimum|required'
+    answer: '<fill in>'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: availability_soon
+    q: 'how soon (are|can|could) you'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: availability_range
+    q: 'what dates are you available|dates (of|you are) availab|availability (dates|window)|available to start and finish|internship (dates|availability)'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: availability_months
+    q: 'what month\(?s\)? are you available'
+    choose: ['<fill in>']
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: availability_start
+    q: '(when|what date) (would|can|could|will) you (be )?(available|able) to start|available to start|earliest (possible )?start|start date'
+    not: '^start date (month|year)'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: availability_end
+    q: '(ideal|anticipated|expected|desired)? ?end date|available until|last day'
+    not: '^end date( \(?(month|year)\)?)|graduat'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: onsite_availability
+    q: '^onsite availability'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: permanent_address
+    q: 'permanent address|home address|mailing address|street address|current address|^address( line 1)?$'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: zip_code
+    q: '^(zip|postal)( ?code)?$'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: prior_government
+    q: 'government employ|(prior|previous|former).*government|worked for (the )?(u\.?s\.?|federal) government|federal employee'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: family_member
+    q: 'family member|relatives?\b|related to (anyone|an employee|a current)'
+    not: 'emergency'
+    choose: ['<fill in>']
+    answer: '<fill in>'
+    block_company: 'u\.?s\.? ?bank|us bancorp'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+  - id: compensation
+    q: 'salary|compensation|pay (expectation|requirement)|desired (pay|rate|wage)|expected (pay|rate|wage)|hourly rate'
+    not: 'current|history|previous|prior'
+    answer: '<fill in>'
+    source: '<where this fact comes from, e.g. cv.md or user stated YYYY-MM-DD>'
+
+  # Every question from the 2026-11-03 waiting list now has an answer above.
