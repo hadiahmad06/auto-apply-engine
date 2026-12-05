@@ -32,13 +32,13 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, read
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { load as loadYaml } from 'js-yaml';
 import { freshLaunchOptions } from '../apply-scope.mjs';
 import { fetchJdViaKnownApi } from '../browser-extract.mjs';
 import { isMainModule } from '../lib/is-main-module.mjs';
 import { getCareerOpsRoot } from '../path-resolver.mjs';
 import { makeAnswerer, factsHash } from './auto-apply-ai.mjs';
 import { decide, loadRules } from './auto-apply-answers.mjs';
+import { loadProfile } from './profile.mjs';
 import { AuthError, askHaiku, parseJson, usage } from './auto-apply-llm.mjs';
 import { SUCCESS, SUCCESS_URL, dismissCookieBanner, fillForm, hasVisibleChallenge, submitForm } from './auto-apply-forms.mjs';
 import { emailBaseline, humanLane } from './auto-apply-human.mjs';
@@ -267,7 +267,6 @@ export function parseCv(md) {
   return { education, coursework, projects: entries(section('Projects')), experience: entries(section('Experience')), skills };
 }
 
-const BOLD = ['AES-128-CCM', '230,400 baud', 'NIST SP 800-38C', 'half-bridge driver', 'piezo transducers', '316L stainless steel', 'IPA vapor-drying', 'wafer cassette', 'iOS/Android/web', 'Python ETL', 'GitHub Actions', 'Python Natural Language Processing', 'SentenceTransformer', 'AWS EC2', 'Express.js', 'Node.js', 'Next.js', 'TypeScript', 'PostgreSQL', 'Supabase', 'DynamoDB', 'SQLite', 'MATLAB', 'GraphTucker', 'MOSFETs', 'Verilog', 'cavitation', 'guardband', 'KiCad', 'FPGA', 'DSP', 'FIR', 'BLE', 'Jest', '88.4%', '8,500', '1,100+', '140+', '80+', '12%', '180 W', '80 kHz'];
 // A "~" stays outside the bold: \textbf{\textasciitilde{}8,500} reads to the fact gate as a claim about a tool named "textbf".
 
 // verify-cv-facts.mjs strips LaTeX in one pass, so in \resumeItem{... using \textbf{Next.js} ...}
@@ -276,7 +275,8 @@ const TOOL_TRIGGER = /\b(using|built with|worked with)\b/i;
 
 export function boldKeywords(text) {
   let out = text;
-  for (const term of BOLD) {
+  // Terms bolded on the resume, from config/profile.yml → auto_apply.bold_terms.
+  for (const term of loadProfile().boldTerms) {
     const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     out = out.replace(new RegExp(`(^|[^\\w*])(${escaped})(?![\\w*])`), '$1**$2**');
   }
@@ -346,7 +346,7 @@ function orderSkills(skills, jd) {
 
 /** Contact block for the CV header, from config/profile.yml so no personal detail lives in code. */
 function profileContact() {
-  const c = loadYaml(readFileSync(join(getCareerOpsRoot(), 'config', 'profile.yml'), 'utf8'))?.candidate ?? {};
+  const c = loadProfile().candidate;
   const link = (value) => {
     const display = String(value ?? '').trim().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/$/, '');
     return display ? { url: `https://${display}`, display } : undefined;
@@ -392,8 +392,8 @@ export function assemblePayload(catalog, selection, jd) {
 
 function compile(payload, dir) {
   const json = join(dir, 'payload.json');
-  const tex = join(dir, 'Hadi_Ahmad_Resume.tex');
-  const pdf = join(dir, 'Hadi_Ahmad_Resume.pdf');
+  const tex = join(dir, `${loadProfile().fileStem}.tex`);
+  const pdf = join(dir, `${loadProfile().fileStem}.pdf`);
   writeFileSync(json, JSON.stringify(payload, null, 2));
   const built = node(['build-cv-latex.mjs', json, tex]);
   if (built.status !== 0) return { error: `resume build failed: ${(built.stderr || '').slice(0, 200)}` };
@@ -405,7 +405,7 @@ function compile(payload, dir) {
   if (!report.compiled) return { error: `resume didn't compile: ${String(report.compileError || report.issues?.join('; ') || 'no report').slice(0, 200)}` };
   const info = spawnSync('pdfinfo', [pdf], { encoding: 'utf8' });
   const pages = Number(/Pages:\s+(\d+)/.exec(info.stdout || '')?.[1]);
-  for (const ext of ['aux', 'log', 'out']) rmSync(join(dir, `Hadi_Ahmad_Resume.${ext}`), { force: true });
+  for (const ext of ['aux', 'log', 'out']) rmSync(join(dir, `${loadProfile().fileStem}.${ext}`), { force: true });
   return { pdf, pages };
 }
 
@@ -477,7 +477,7 @@ async function attempt(browser, entry, rules, dryRun, noAi = false) {
   const save = () => writeFileSync(join(recordDir, 'record.json'), JSON.stringify(record, null, 2));
 
   try {
-    const cvCopy = join(recordDir, 'Hadi_Ahmad_Resume.pdf');
+    const cvCopy = join(recordDir, `${loadProfile().fileStem}.pdf`);
     if (entry.cv) copyFileSync(entry.cv, cvCopy);
     record.resume = entry.cv ? cvCopy : null;
     await page.goto(record.formUrl, { waitUntil: 'networkidle', timeout: 45000 }).catch(() => {});

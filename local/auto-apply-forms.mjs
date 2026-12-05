@@ -342,7 +342,7 @@ export async function fillForm(page, { rules, company, title = '', cvPdf, ai = n
     await rulesPass();
   }
 
-  // Last resort: nothing waits on Hadi. Leftover required questions get a quick plausible answer.
+  // Last resort: nothing waits on you. Leftover required questions get a quick plausible answer.
   for (const b of [...blockers]) {
     if (b.kind === 'file' || !b.required) continue;
     const q = (await readForm(page)).find((x) => sameQuestion(x, b));

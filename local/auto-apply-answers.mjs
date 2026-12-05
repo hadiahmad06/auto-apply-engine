@@ -9,15 +9,16 @@
 import { readFileSync } from 'node:fs';
 import * as yaml from 'js-yaml';
 
-// Hadi's stated availability per term, 2026-11-02. Fall and winter cross into the next year.
-const TERMS = { spring: ['January 20', 'May 20'], summer: ['May 12', 'September 6'], fall: ['September 1', 'January 15'], winter: ['December 23', 'January 18'] };
+import { loadProfile } from './profile.mjs';
+
 
 /** Start and end dates for the term a posting names, defaulting to the next summer. */
 export function termDates(title = '', now = new Date()) {
   const t = title.toLowerCase();
   const term = ['spring', 'summer', 'fall', 'winter'].find((x) => t.includes(x)) || (t.includes('autumn') ? 'fall' : 'summer');
   const stated = /\b(20\d\d)\b/.exec(t);
-  const [startDay, endDay] = TERMS[term];
+  // Availability per term, from config/profile.yml → auto_apply.availability.
+  const [startDay, endDay] = loadProfile().terms[term];
   let startYear;
   if (stated) {
     // "Winter 2027" means the break that ends in January 2027.
@@ -32,20 +33,21 @@ export function termDates(title = '', now = new Date()) {
   return { term, year: String(stated ? stated[1] : startYear), start, end, range: `${start} - ${end}` };
 }
 
-// Hadi's portfolio, by role type (stated 2026-11-03). Mixed or unclear titles get the main page.
+// Portfolio by role type, from config/profile.yml → auto_apply.portfolio. Mixed or unclear titles get default.
 const HARDWARE_ROLE = /electrical|hardware|embedded|firmware|fpga|asic|rtl|verilog|digital design|design verification|silicon|analog|power|avionics|pcb|circuit|test engineer|mechatronic/i;
 const SOFTWARE_ROLE = /software|\bswe\b|developer|frontend|front-end|backend|back-end|full[ -]?stack|mobile|\bweb\b|\bdata\b|machine learning|\bml\b|\bai\b|cloud|devops|security engineer/i;
 
 export function portfolioFor(title = '') {
   const hw = HARDWARE_ROLE.test(title);
   const sw = SOFTWARE_ROLE.test(title);
-  if (hw && !sw) return 'https://hadiahm.ad/hw';
-  if (sw && !hw) return 'https://hadiahm.ad/sw';
-  return 'https://hadiahm.ad/';
+  const { portfolio } = loadProfile();
+  if (hw && !sw) return portfolio.hardware;
+  if (sw && !hw) return portfolio.software;
+  return portfolio.default;
 }
 
 const fillTerm = (text, dates) => String(text)
-  .replaceAll('{portfolio}', dates.portfolio || 'https://hadiahm.ad/')
+  .replaceAll('{portfolio}', dates.portfolio || loadProfile().portfolio.default)
   .replaceAll('{term_range}', dates.range)
   .replaceAll('{term_start}', dates.start)
   .replaceAll('{term_end}', dates.end)

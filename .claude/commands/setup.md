@@ -89,16 +89,35 @@ The engine answers form questions from two files. Both are gitignored, so they s
 
 Check: `node local/auto-apply.mjs queue show` runs without a YAML error.
 
-## Step 6: Replace the previous owner's details in the code
+## Step 6: Engine details (`auto_apply:` in `config/profile.yml`)
 
-The engine was written for one person, so a few of their details are written into the code. Show the user each spot, then put in their details (or read them from `config/profile.yml`):
+The engine reads the rest of its personal details from the `auto_apply:` section at the end of `config/profile.yml` (loaded by `local/profile.mjs`). If the section is missing, add it. Ask about one key at a time:
 
-- `local/auto-apply-ai.mjs`: the Haiku prompt names the previous owner ("on ... behalf", their location). Replace those with the new user's name and location, or read them from the profile.
-- `local/auto-apply-answers.mjs`: `TERMS` (availability dates per term) and the portfolio URLs that `{portfolio}` resolves to. Ask for their dates and site.
-- `local/auto-apply.mjs`: the `BOLD` list, terms from the previous owner's CV that get bolded on the resume. Replace it with 10-30 specific terms from the new `cv.md` (tools, numbers, standards), or empty it.
-- `.claude/commands/auto-apply.md` and code comments: the previous owner's first name. Replace it with the new user's.
+```yaml
+auto_apply:
+  # Start and end day per term ("Month Day"). Fall and winter end the next year.
+  availability:
+    spring: [January 20, May 20]
+    summer: [May 12, September 6]
+    fall: [September 1, January 15]
+    winter: [December 23, January 18]
+  # {portfolio} in answers.yml, picked by job title. Mixed or unclear titles get default.
+  portfolio:
+    default: https://example.com/
+    hardware: https://example.com/hw
+    software: https://example.com/sw
+  # Terms bolded on the resume wherever a bullet contains them.
+  bold_terms:
+    - 'Python'
+```
 
-Check: `grep -rn "hadiahm.ad\|Hadi" local/*.mjs .claude/commands/*.md` finds nothing left that would change what the engine sends.
+- **`availability`:** the dates they can start and end for each term they would intern in. Leave out a term they wouldn't work, and the engine uses a generic default for it.
+- **`portfolio`:** one link is enough. Put it under `default` and delete the other two. Separate hardware and software pages are optional.
+- **`bold_terms`:** propose 10-30 specific terms from their `cv.md` (tools, numbers, standards, part names) and let them cut or add. Exact text only: a term is bolded only where a bullet contains it word for word.
+
+Their name, phone, email and links in the resume header, the resume file name, and the name the Haiku prompts use all come from `candidate:` (Step 3).
+
+Check: `node --input-type=module -e "import {loadProfile} from './local/profile.mjs'; const p=loadProfile(); console.log(p.name, p.fileStem, p.terms, p.portfolio, p.boldTerms.length)"` shows their values.
 
 ## Step 7: Optional extras
 
@@ -107,7 +126,6 @@ Ask about each in one line. Skipping is fine.
 - **Gmail code reading:** some ATSs email a one-time code. With `GMAIL_IMAP_USER` and `GMAIL_APP_PASSWORD` (a Google app password the user creates themselves) in `.env`, the engine reads the code by itself. The user types the password into `.env`, never into chat.
 - **`AUTO_APPLY_MIN_SCORE`** (default 60): the lowest match score the engine applies to.
 - **`AUTO_APPLY_LEVER=playwright`**: by default, Lever postings are saved for Claude in Chrome, because Lever rejects the automated browser after its captcha.
-- **Morning brief:** `local/io.career-ops.morning.plist` is a launchd job with the previous owner's paths in it. Edit the paths before loading it, or skip it.
 
 ## Step 8: Dry run
 
@@ -117,13 +135,42 @@ Ask about each in one line. Skipping is fine.
 
 Check: at least one role shows "Would send", and the resume PDF from Step 4 looks right to the user.
 
-## Step 9: Going live
+## Step 9: Shortcuts and automation
+
+Ask about each one. Each is optional, and each changes the user's machine, so get a yes before running it.
+
+1. **`apply` command.** `local/apply.sh` runs the whole engine to the end in a plain terminal, without spending Claude tokens. `apply` runs it, `apply 50` lowers the match floor for that run, and `apply scan` rescans the portals first. Make it executable and add the alias, with this clone's real path (run from the repo root):
+
+   ```bash
+   chmod +x local/apply.sh && echo "alias apply='$PWD/local/apply.sh'" >> ~/.zshrc
+   ```
+
+   Use `~/.bashrc` if their shell is bash (`echo $SHELL`). Then tell them to open a new terminal or run `source ~/.zshrc`, because a `source` you run doesn't reach their terminal.
+
+   Check: `grep "alias apply=" ~/.zshrc` shows the path to this clone, with no duplicate line.
+
+2. **Morning brief (macOS).** `local/io.career-ops.morning.plist` is a launchd job that runs `node local/deck.mjs morning` every morning. Its paths belong to the previous owner, so write a copy with this machine's paths:
+
+   ```bash
+   sed -e "s|/Users/hadiahmad/Documents/Development/apps/career-ops|$PWD|g" \
+       -e "s|/opt/homebrew/bin/node|$(command -v node)|" \
+       -e "s|/Users/hadiahmad/.local/bin|$(dirname "$(command -v claude)")|" \
+       local/io.career-ops.morning.plist > ~/Library/LaunchAgents/io.career-ops.morning.plist
+   launchctl load ~/Library/LaunchAgents/io.career-ops.morning.plist
+   ```
+
+   Check: `launchctl list | grep io.career-ops.morning` shows the job, and `grep -c hadiahmad ~/Library/LaunchAgents/io.career-ops.morning.plist` prints 0 (unless that is their username).
+
+3. **Recurring scans.** If they want new postings picked up on their own, offer `/loop` or `/schedule` with `node scan.mjs`, or point them to `docs/AUTOMATION.md`.
+
+## Step 10: Going live
 
 Explain plainly, in a few lines:
 
 - `/auto-apply` **submits real applications with no review**, using `answers.yml`, `facts.md` and Haiku. A low-confidence answer still gets sent.
 - `/queue show` lists roles waiting on an answer. `/queue log` shows every answer given.
 - `/sprint` is the slower mode: it prepares up to 3 applications and the user clicks Submit.
+- `apply` (if they set it up in Step 9) does the same as `/auto-apply` from a plain terminal.
 
 Do not run `/auto-apply` for real yourself. The user starts it by typing `/auto-apply` when they're ready.
 

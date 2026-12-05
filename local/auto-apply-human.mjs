@@ -4,12 +4,12 @@
  * When Submit hits a captcha or Greenhouse's emailed security code, the window
  * stays open and comes to the front, a notification fires, and (for Greenhouse)
  * the code is read from Gmail, copied to the clipboard and shown box by box.
- * Hadi does the human step; this only watches for the confirmation. Nothing here
+ * You do the human step; this only watches for the confirmation. Nothing here
  * types the code or touches the captcha.
  *
  * Gmail access: IMAP through curl, using GMAIL_IMAP_USER and GMAIL_APP_PASSWORD
- * from the data root's .env (an app password Hadi creates himself). Without them
- * the lane still runs; Hadi reads the code from his inbox.
+ * from the data root's .env (an app password you create yourself). Without them
+ * the lane still runs; you read the code from your inbox.
  */
 
 import { spawnSync } from 'node:child_process';
@@ -106,7 +106,7 @@ function newCode(root, baseline) {
 }
 
 /**
- * Holds the page open for Hadi. Returns { outcome: 'sent' | 'bot-check', evidence }.
+ * Holds the page open for you. Returns { outcome: 'sent' | 'bot-check', evidence }.
  * `isDone(page)` says whether the confirmation is showing.
  */
 export async function humanLane(page, { root, company, title, kind, baseline, isDone }) {

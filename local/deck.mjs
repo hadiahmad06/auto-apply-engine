@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * local/deck.mjs — Hadi's application deck. User-owned: gitignored, never auto-updated.
+ * local/deck.mjs — the application deck. User-owned: gitignored, never auto-updated.
  *
  * The idea: applying is slow and its reward is far away and uncertain, so this
  * moves the waiting and deciding out of the session. Machines scan, rank and
