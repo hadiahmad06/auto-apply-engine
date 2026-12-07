@@ -9,6 +9,8 @@ The user typed this command. That is the authorization for every submission this
 
 **The goal is a number of applications SENT, not attempted.** The script walks the ranked pool best first. Each failure (bot check, form error, unanswerable question, failed resume build, duplicate) costs that one candidate, and the script moves to the next one. It ends only when the target is sent or every candidate in the pool has been tried. Your only job is to keep it running until it says so.
 
+**Workday roles open in their own windows** (up to 6 at once) that keep running between calls. Each one asks the user directly, with a notification and by coming to the front: paste a password, open a verification link, click Submit at Review. Only one window asks at a time. None of that involves you: don't wait for the user, don't relay those prompts, just keep the loop going. Lines like "Workday window started" or "N Workday windows still open" are progress, and the run keeps printing `CONTINUE` until every window has finished.
+
 ## The loop
 
 1. Run `node local/auto-apply.mjs run`.

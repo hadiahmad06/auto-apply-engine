@@ -13,10 +13,12 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 const WAIT_MS = Number(process.env.AUTO_APPLY_HUMAN_WAIT_MS) || 5 * 60 * 1000;
+// How long a captcha or code waits for another window to finish with you first.
+const TURN_WAIT_MS = 4 * 60 * 1000;
 
 function envFile(root) {
   const p = join(root, '.env');
@@ -34,12 +36,41 @@ function creds(root) {
   return e.GMAIL_IMAP_USER && e.GMAIL_APP_PASSWORD ? { user: e.GMAIL_IMAP_USER, pass: e.GMAIL_APP_PASSWORD.replace(/\s+/g, '') } : null;
 }
 
-/** Live line straight to the terminal: the run loop captures stdout until the step ends. */
+// ── Progress and pause, shared by the engine and every Workday window ─────────
+// local/apply.sh sets AUTO_APPLY_PROGRESS=1 and shows data/auto-apply/progress.log live,
+// so lines from background windows (which have no terminal) reach you too.
+
+const autoDir = (root) => join(root, 'data', 'auto-apply');
+let progressRoot = null;
+/** Where progress lines go: the data root, set once by whoever starts. */
+export function setProgressRoot(root) { progressRoot = root; }
+
+/** One timestamped line in progress.log. */
+export function progress(msg) {
+  if (!progressRoot) return;
+  const time = new Date().toTimeString().slice(0, 8);
+  const lines = String(msg).split('\n').filter((l) => l.trim()).map((l) => `[${time}] ${l}`).join('\n');
+  if (!lines) return;
+  try { mkdirSync(autoDir(progressRoot), { recursive: true }); appendFileSync(join(autoDir(progressRoot), 'progress.log'), `${lines}\n`); } catch { /* progress is best effort */ }
+}
+
+/** Live line for you: progress.log under apply.sh, else straight to the terminal. */
 export function say(msg) {
+  progress(msg);
+  if (process.env.AUTO_APPLY_PROGRESS) return;
   try { const fd = openSync('/dev/tty', 'w'); writeSync(fd, `${msg}\n`); } catch { process.stderr.write(`${msg}\n`); }
 }
 
+/** Paused with `local/apply.sh pause` (or p in its terminal): nothing new starts and no window acts. */
+export const isPaused = (root) => existsSync(join(autoDir(root), 'PAUSED'));
+
+/** Waits out a pause. */
+export async function whilePaused(root) {
+  while (isPaused(root)) await new Promise((r) => setTimeout(r, 1500));
+}
+
 export function notify(title, msg) {
+  if (process.env.AUTO_APPLY_QUIET) return; // tests
   const q = (s) => JSON.stringify(String(s).slice(0, 200));
   spawnSync('osascript', ['-e', `display notification ${q(msg)} with title ${q(title)} sound name "Glass"`]);
 }
@@ -83,6 +114,79 @@ export function extractCode(raw) {
   return m ? m[1] : null;
 }
 
+/** A raw IMAP body as plain text: MIME parts decoded, quoted-printable and HTML flattened, links kept. */
+export function decodeMail(raw) {
+  const parts = String(raw).split(/\r?\n--[^\r\n]+\r?\n/);
+  const bodies = parts.map((part) => {
+    const split = part.search(/\r?\n\r?\n/);
+    const head = split >= 0 && /^[\s\S]*?Content-/i.test(part.slice(0, split)) ? part.slice(0, split) : '';
+    const body = head ? part.slice(split) : part;
+    if (/base64/i.test(head)) return Buffer.from(body.replace(/\s+/g, ''), 'base64').toString('utf8');
+    if (/quoted-printable/i.test(head) || /=\r?\n/.test(body)) {
+      return Buffer.from(body.replace(/=\r?\n/g, '').replace(/=([0-9A-F]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))), 'latin1').toString('utf8');
+    }
+    return body;
+  });
+  return bodies.join(' ')
+    .replace(/<a\b[^>]*href="([^"]+)"[^>]*>/gi, ' $1 ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ');
+}
+
+// ── Workday account verification ─────────────────────────────────────────────
+// Workday mails "Verify your candidate account" from <tenant>@otp.workday.com.
+
+function workdayUids(c, tenant) {
+  const d = new Date(Date.now() - 24 * 3600 * 1000);
+  const since = `${d.getDate()}-${MONTHS[d.getMonth()]}-${d.getFullYear()}`;
+  const out = imap(c, 'imaps://imap.gmail.com/INBOX', `UID SEARCH FROM "${tenant ? `${tenant}@` : ''}otp.workday.com" SINCE ${since}`);
+  return (out.match(/\* SEARCH([\d ]*)/)?.[1] || '').trim().split(/\s+/).filter(Boolean).map(Number);
+}
+
+/** Highest Workday verification mail UID right now; the one we want must arrive after it. */
+export function workdayMailBaseline(root, tenant) {
+  const c = creds(root);
+  if (!c) return null;
+  return Math.max(0, ...workdayUids(c, tenant));
+}
+
+/**
+ * The verification link (or code) in a Workday mail's text. kind 'reset' wants the
+ * password-reset link (.../passwordreset/<token>/) instead; the two never mix, since
+ * both mails come from the same sender.
+ */
+export function extractWorkdayVerification(text, host = '', kind = 'verify') {
+  const urls = [...text.matchAll(/https?:\/\/[^\s"'<>)]+/g)].map((m) => m[0].replace(/[.,;]+$/, ''));
+  const all = urls.filter((u) => /myworkday(jobs|site)?\.com|workday\.com/i.test(u) && !/privacy|unsubscribe|\.(png|jpg|gif)\b/i.test(u));
+  if (kind === 'reset') {
+    const reset = all.find((u) => (!host || u.includes(host)) && /\/passwordreset\//i.test(u)) || all.find((u) => /\/passwordreset\//i.test(u));
+    return reset ? { link: reset } : null;
+  }
+  if (/reset your password/i.test(text)) return null;
+  const workday = all.filter((u) => !/\/passwordreset\//i.test(u));
+  const link = workday.find((u) => (!host || u.includes(host)) && /verif|activat|confirm|token|otp/i.test(u))
+    || workday.find((u) => /verif|activat|confirm|token|otp/i.test(u));
+  if (link) return { link };
+  const code = text.match(/(?:verification code|one[- ]time (?:pass)?code|your code)\s*(?:is)?\s*:?\s*([A-Za-z0-9]{4,10})\b/i);
+  return code ? { code: code[1] } : null;
+}
+
+/** Newest unused Workday verification after the baseline: { uid, link } or { uid, code }. */
+export function newWorkdayVerification(root, baseline, { tenant, host, kind = 'verify' }) {
+  const c = creds(root);
+  if (!c) return null;
+  const used = loadUsed(root);
+  const fresh = workdayUids(c, tenant).filter((u) => u > (baseline || 0) && !used.uids.includes(u)).sort((a, b) => b - a);
+  for (const uid of fresh.slice(0, 3)) {
+    const found = extractWorkdayVerification(decodeMail(imap(c, `imaps://imap.gmail.com/INBOX;UID=${uid}`)), host, kind);
+    if (found) return { uid, ...found };
+  }
+  return null;
+}
+
+export function markWorkdayUsed(root, uid) { markUsed(root, uid, null); }
+export const hasMailAccess = (root) => !!creds(root);
+
 const usedPath = (root) => join(root, 'data', 'auto-apply', 'used-codes.json');
 const loadUsed = (root) => { try { return JSON.parse(readFileSync(usedPath(root), 'utf8')); } catch { return { uids: [], codes: [] }; } };
 function markUsed(root, uid, code) {
@@ -105,11 +209,145 @@ function newCode(root, baseline) {
   return null;
 }
 
+// ── Your attention: one window at a time ──────────────────────────────────────
+// Every moment that grabs you (a new window opening, a password to paste, a link to
+// open, a captcha, Review waiting for Submit) first takes this turn. It is a
+// directory, because mkdir is atomic: two windows, or two processes, can't both win.
+// The holder refreshes it while it waits on you; a holder that died or went silent
+// for TURN_STALE_MS loses it.
+
+const TURN_STALE_MS = 3 * 60 * 1000;
+const turnDir = (root) => join(root, 'data', 'auto-apply', 'human-turn.lock');
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const readOwner = (root) => { try { return JSON.parse(readFileSync(join(turnDir(root), 'owner.json'), 'utf8')); } catch { return null; } };
+
+/** Who holds the turn, or '' when nobody does. */
+export function turnOwner(root) { return readOwner(root)?.who || ''; }
+
+/** Takes the turn if it's free (or its holder died or went silent). True when you hold it. */
+export function tryTakeTurn(root, who) {
+  const dir = turnDir(root);
+  try {
+    mkdirSync(dirname(dir), { recursive: true });
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'owner.json'), JSON.stringify({ pid: process.pid, who, at: Date.now() }));
+    return true;
+  } catch {
+    const owner = readOwner(root);
+    if (!owner) return false; // just taken, owner not written yet
+    if (owner.pid === process.pid && owner.who === who) return true;
+    if (!alive(owner.pid) || Date.now() - owner.at > TURN_STALE_MS) {
+      rmSync(dir, { recursive: true, force: true });
+      return tryTakeTurn(root, who);
+    }
+    return false;
+  }
+}
+
+/** True while another live window (not `who`) has your attention. */
+export function someoneElseHasYou(root, who) {
+  const owner = readOwner(root);
+  if (!owner || (owner.pid === process.pid && owner.who === who)) return false;
+  return alive(owner.pid) && Date.now() - owner.at <= TURN_STALE_MS;
+}
+
+/** True while a window in another process has your attention (the engine's own captcha turn doesn't count). */
+export function anotherProcessHasYou(root) {
+  const owner = readOwner(root);
+  return !!owner && owner.pid !== process.pid && alive(owner.pid) && Date.now() - owner.at <= TURN_STALE_MS;
+}
+
+/** Keeps a held turn fresh while it waits on you. */
+export function touchTurn(root, who) {
+  const owner = readOwner(root);
+  if (owner && owner.pid === process.pid && (!who || owner.who === who)) {
+    try { writeFileSync(join(turnDir(root), 'owner.json'), JSON.stringify({ ...owner, at: Date.now() })); } catch { /* released meanwhile */ }
+  }
+}
+
+/** Gives the turn back. Only its holder can (same process and, when given, same window). */
+export function releaseTurn(root, who) {
+  const owner = readOwner(root);
+  if (owner && owner.pid === process.pid && (!who || owner.who === who)) rmSync(turnDir(root), { recursive: true, force: true });
+}
+
+/** Waits for the turn, up to maxWaitMs. True once held. */
+export async function waitForTurn(root, who, maxWaitMs = Infinity) {
+  const until = Date.now() + maxWaitMs;
+  while (!tryTakeTurn(root, who)) {
+    if (Date.now() > until) return false;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return true;
+}
+
+/**
+ * Runs fn while holding the turn, e.g. opening a window (a new window takes focus).
+ * Waits while someone else is busy with you.
+ */
+export async function quietly(root, who, fn) {
+  await whilePaused(root);
+  await waitForTurn(root, who);
+  try { return await fn(); } finally { releaseTurn(root, who); }
+}
+
+// ── Holding still: every automated action waits while it should ──────────────
+// A window registers a hold (setHold); from then on every Playwright action on its
+// page (click, type, fill, upload, navigate, key press) first waits while the hold
+// says so: you paused, or another window has your attention. One hook on Playwright's
+// action methods, so no code path in any filler can slip past it.
+
+const holdFns = new WeakMap();
+let holdsInstalled = false;
+const LOCATOR_ACTIONS = ['click', 'dblclick', 'fill', 'check', 'uncheck', 'setChecked', 'setInputFiles', 'press', 'pressSequentially', 'type', 'selectOption', 'focus', 'hover', 'tap', 'clear', 'dispatchEvent'];
+const PAGE_ACTIONS = ['goto', 'reload', 'goBack', 'click', 'fill', 'check', 'type', 'press', 'setInputFiles', 'selectOption'];
+const KEYBOARD_ACTIONS = ['type', 'press', 'insertText', 'down', 'up'];
+
+function wrapActions(proto, names, pageOf) {
+  for (const name of names) {
+    const original = proto[name];
+    if (typeof original !== 'function' || original.held) continue;
+    const wrapped = async function heldAction(...args) {
+      let pg = null;
+      try { pg = pageOf(this); } catch { /* not tied to a page */ }
+      const wait = pg && holdFns.get(pg);
+      if (wait) await wait();
+      return original.apply(this, args);
+    };
+    wrapped.held = true;
+    proto[name] = wrapped;
+  }
+}
+
+/** Makes every action on `page` wait while shouldWait() is true. */
+export function setHold(page, shouldWait) {
+  if (!holdsInstalled) {
+    holdsInstalled = true;
+    wrapActions(Object.getPrototypeOf(page.locator('html')), LOCATOR_ACTIONS, (l) => l.page());
+    wrapActions(Object.getPrototypeOf(page), PAGE_ACTIONS, (p) => p);
+    wrapActions(Object.getPrototypeOf(page.keyboard), KEYBOARD_ACTIONS, (k) => k._page);
+  }
+  holdFns.set(page, async () => { while (shouldWait() && !page.isClosed()) await new Promise((r) => setTimeout(r, 700)); });
+}
+
 /**
  * Holds the page open for you. Returns { outcome: 'sent' | 'bot-check', evidence }.
  * `isDone(page)` says whether the confirmation is showing.
  */
-export async function humanLane(page, { root, company, title, kind, baseline, isDone }) {
+export async function humanLane(page, { root, company, title, kind, baseline, isDone, turnWaitMs = TURN_WAIT_MS }) {
+  // Wait while another window has you (a Workday Review, a password), then come forward.
+  const who = `${company}: ${title}`;
+  if (!(await waitForTurn(root, who, turnWaitMs))) {
+    return { outcome: 'bot-check', evidence: `${kind}; another window had your attention the whole ${Math.round(turnWaitMs / 1000)} s it could wait` };
+  }
+  try {
+    return await laneWithTurn(page, { root, company, title, kind, baseline, isDone, who });
+  } finally {
+    releaseTurn(root, who);
+  }
+}
+
+async function laneWithTurn(page, { root, company, title, kind, baseline, isDone, who }) {
   await page.bringToFront().catch(() => {});
   const emailCode = /code/i.test(kind);
   say(`\n>>> YOUR TURN: ${title} @ ${company}. ${emailCode ? 'Greenhouse emailed a security code.' : 'Solve the captcha in the open window, then Submit.'}`);
@@ -136,6 +374,7 @@ export async function humanLane(page, { root, company, title, kind, baseline, is
         notify(`${company} code: ${found.code}`, 'Copied. Paste it into the first box, then Submit.');
       }
     }
+    touchTurn(root, who);
     await page.waitForTimeout(3000);
   }
   if (shown) markUsed(root, shown.uid, shown.code);

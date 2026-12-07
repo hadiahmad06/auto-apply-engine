@@ -376,7 +376,7 @@ export async function fillForm(page, { rules, company, title = '', cvPdf, ai = n
   return { answers, blockers: blockers.filter((b) => b.kind === 'file' || finalForm.some((x) => sameQuestion(x, b))) };
 }
 
-const DECLINE = /decline|prefer not|don'?t wish|do not wish|not to (say|answer|disclose)|n\/a|not applicable/i;
+export const DECLINE = /decline|prefer not|rather not|don'?t wish|do not wish|wish not|choose not|not declared|undeclared|not to (say|answer|disclose|identify)|n\/a|not applicable/i;
 const PLACEHOLDER = /^(select|choose|please select|--|\.\.\.)/i;
 /** A quick plausible answer for a question nothing else settled. */
 export function fallbackValue(q) {

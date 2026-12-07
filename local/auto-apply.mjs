@@ -21,19 +21,25 @@
  *  - The Haiku calls have no tools, no MCP and no project context, and their JSON
  *    is validated. A posting can skew a score, but it can't run anything.
  *  - A question with no stated answer stops that application. Nothing is guessed.
- *  - Captchas and bot checks are never solved. Nothing here creates accounts or
- *    enters passwords, so only Greenhouse, Ashby and Lever are reachable.
+ *  - Captchas and bot checks are never solved, and nothing here types a password.
+ *  - Workday runs in its own windows (local/workday-try.mjs as a background worker,
+ *    up to WORKDAY_PARALLEL at once). Each one needs you for a moment: paste a
+ *    password, open a verification link, and click Submit at Review. One window has
+ *    your attention at a time (the turn in auto-apply-human.mjs): new windows, Greenhouse
+ *    captchas and codes all wait for it too. Workers outlive a step; the next
+ *    step collects what they finished.
  *  - The full record of an application is written BEFORE Submit is clicked.
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { freshLaunchOptions } from '../apply-scope.mjs';
 import { fetchJdViaKnownApi } from '../browser-extract.mjs';
+import { checkLivenessViaApi } from '../liveness-api.mjs';
 import { isMainModule } from '../lib/is-main-module.mjs';
 import { getCareerOpsRoot } from '../path-resolver.mjs';
 import { makeAnswerer, factsHash } from './auto-apply-ai.mjs';
@@ -41,11 +47,15 @@ import { decide, loadRules } from './auto-apply-answers.mjs';
 import { loadProfile } from './profile.mjs';
 import { AuthError, askHaiku, parseJson, usage } from './auto-apply-llm.mjs';
 import { SUCCESS, SUCCESS_URL, dismissCookieBanner, fillForm, hasVisibleChallenge, submitForm } from './auto-apply-forms.mjs';
-import { emailBaseline, humanLane } from './auto-apply-human.mjs';
+import { anotherProcessHasYou, emailBaseline, humanLane, isPaused, progress, quietly, setHold, setProgressRoot, turnOwner } from './auto-apply-human.mjs';
+import { isWorkday, workdayPostingStatus, workdayPostingUrl } from './auto-apply-workday.mjs';
 import { loadDeck, markProcessed, rebuild, saveDeck } from './deck.mjs';
 
 const CODE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ROOT = getCareerOpsRoot();
+setProgressRoot(ROOT);
+// Status lines: progress.log under apply.sh (it shows them live), stderr otherwise.
+const note = (msg) => { progress(msg); if (!process.env.AUTO_APPLY_PROGRESS) console.error(msg); };
 const DIR = join(ROOT, 'data', 'auto-apply');
 const STATE = join(DIR, 'state.json');
 const ANSWERS = join(DIR, 'answers.yml');
@@ -65,6 +75,10 @@ const MIN_SCORE = Number(process.env.AUTO_APPLY_MIN_SCORE) || 60;
 // row on one ATS pauses that ATS for the rest of the run; the run goes on with the others.
 const ATS_BREAKER = 3;
 const BREAKER_OUTCOMES = new Set(['unconfirmed', 'form-error']);
+// Workday windows open at once. Each waits its turn for you, so more only queues more.
+const WORKDAY_PARALLEL = Number(process.env.AUTO_APPLY_WORKDAY_PARALLEL) || 6;
+// A Greenhouse/Ashby form takes ~1-2 minutes; none starts this close to the end of a step.
+const INPROCESS_TAIL_MS = 2 * 60 * 1000;
 const SCAN_STALE_MS = 20 * 60 * 60 * 1000;
 const JD_EXCERPT = 2600;
 // Bump when form reading or answering changes, so every queued form is checked again.
@@ -87,12 +101,14 @@ export function atsOf(url) {
   if (/(^|\.)greenhouse\.io$/.test(host)) return 'greenhouse';
   if (host === 'jobs.ashbyhq.com') return 'ashby';
   if (/^jobs(\.eu)?\.lever\.co$/.test(host)) return 'lever';
+  if (isWorkday(url)) return 'workday';
   return null;
 }
 
 export function applyUrl(url) {
   const ats = atsOf(url);
   if (process.env.AUTO_APPLY_TEST_HOST && url.includes(process.env.AUTO_APPLY_TEST_HOST)) return url;
+  if (ats === 'workday') return workdayPostingUrl(url);
   const u = new URL(url);
   if (ats === 'greenhouse' && /embed\/job_app/.test(u.pathname)) {
     return `https://job-boards.greenhouse.io/${u.searchParams.get('for')}/jobs/${u.searchParams.get('token')}`;
@@ -177,7 +193,7 @@ async function scoreRoles(state, cards, budgetEnd) {
   const todo = cards.filter((c) => !state.scores[c.url]);
   if (!todo.length) return 0;
 
-  console.error(`Reading ${todo.length} job descriptions...`);
+  note(`Reading ${todo.length} job descriptions...`);
   await inParallel(todo, 8, async (card) => { card.jd = await cacheJd(card.url); });
 
   const batches = [];
@@ -208,7 +224,7 @@ async function scoreRoles(state, cards, budgetEnd) {
     }
     finished += batch.length;
     saveState(state);
-    console.error(`Ranked ${finished}/${todo.length}`);
+    note(`Ranked ${finished}/${todo.length}`);
   });
   return todo.filter((c) => !state.scores[c.url]).length;
 }
@@ -216,7 +232,7 @@ async function scoreRoles(state, cards, budgetEnd) {
 function maybeScan() {
   const runs = join(ROOT, 'data', 'scan-runs.tsv');
   if (existsSync(runs) && Date.now() - statSync(runs).mtimeMs < SCAN_STALE_MS) return;
-  console.error('Scanning for new roles...');
+  note('Scanning for new roles...');
   node(['scan.mjs'], { timeout: 5 * 60 * 1000 });
 }
 
@@ -427,9 +443,25 @@ export function buildResume(catalog, selection, jd, dir) {
 
 // ── Sending one application ─────────────────────────────────────────────────────────────
 
+// The run in progress, so the session total can count its open Workday windows.
+let currentRun = null;
+
 function appendLog(row) {
   if (!existsSync(LOG_TSV)) writeFileSync(LOG_TSV, 'time\toutcome\tcompany\trole\turl\tanswers\trecord\n');
   appendFileSync(LOG_TSV, `${[row.time, row.outcome, row.company, row.title, row.url, row.answers, row.record].map(cell).join('\t')}\n`);
+  const total = sessionTotal();
+  if (total) progress(total);
+}
+
+/** "This session: 3 sent · 5 skipped · 2 windows open · 14 min", counted since apply.sh started. */
+function sessionTotal() {
+  const since = process.env.AUTO_APPLY_SESSION;
+  if (!since || !existsSync(LOG_TSV)) return '';
+  const rows = readFileSync(LOG_TSV, 'utf8').split('\n').slice(1).map((l) => l.split('\t')).filter((c) => c[0] >= since);
+  const sent = rows.filter((c) => c[1] === 'sent' || c[1] === 'dry-run:would-send' || c[1] === 'dry-run:review').length;
+  const open = Object.keys(currentRun?.workers || {}).length;
+  const mins = Math.round((Date.now() - Date.parse(since)) / 60000);
+  return `This session: ${sent} sent · ${rows.length - sent} skipped · ${open} window${open === 1 ? '' : 's'} open · ${mins} min`;
 }
 
 function recordTracker(entry, recordDir, today) {
@@ -463,13 +495,16 @@ async function isDuplicate(entry) {
 
 const answered = (answers) => answers.filter((a) => a.answer).length;
 
-async function attempt(browser, entry, rules, dryRun, noAi = false) {
+// When this step must be done by. A captcha waiting on another window gives up in time.
+let stepDeadline = Infinity;
+const HUMAN_LANE_MS = Number(process.env.AUTO_APPLY_HUMAN_WAIT_MS) || 5 * 60 * 1000;
+
+async function attempt(getPage, entry, rules, dryRun, noAi = false, beforeSubmit = () => {}) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const recordDir = join(RECORDS, `${stamp}-${slug(entry.company)}-${hashOf(entry.url)}`);
   mkdirSync(recordDir, { recursive: true });
-  const context = await browser.newContext(existsSync(BROWSER_STATE) ? { storageState: BROWSER_STATE } : {});
-  const page = await context.newPage();
-  page.setDefaultTimeout(15000);
+  // One window for every Greenhouse/Ashby form in this step: a new window per role took focus each time.
+  const { context, page } = await getPage();
   const record = {
     company: entry.company, role: entry.title, url: entry.url, formUrl: applyUrl(entry.url), match: entry.score, why: entry.reason,
     startedAt: new Date().toISOString(), dryRun, outcome: 'started', answers: [], blockers: [],
@@ -520,14 +555,17 @@ async function attempt(browser, entry, rules, dryRun, noAi = false) {
       return { outcome: 'would-send', recordDir, answers: answered(answers) };
     }
 
-    // The record is on disk before the click, so a crash can't lose what was said.
+    // The record is on disk before the click, so a crash can't lose what was said,
+    // and the run marks this role as tried, so Ctrl+C right after the click can't send it twice.
     save();
+    beforeSubmit();
     const humanOn = !process.env.AUTO_APPLY_HEADLESS && process.env.AUTO_APPLY_HUMAN !== '0';
     const baseline = humanOn && atsOf(entry.url) === 'greenhouse' ? emailBaseline(ROOT) : null;
     let result = await submitForm(page);
     if (result.outcome === 'bot-check' && humanOn) {
       result = await humanLane(page, {
         root: ROOT, company: entry.company, title: entry.title, kind: result.evidence, baseline,
+        turnWaitMs: Math.max(15000, stepDeadline + 90 * 1000 - Date.now() - HUMAN_LANE_MS),
         isDone: async (pg) => SUCCESS_URL.test(new URL(pg.url()).pathname) || SUCCESS.test(await pg.locator('body').innerText()),
       });
     }
@@ -549,8 +587,10 @@ async function attempt(browser, entry, rules, dryRun, noAi = false) {
     save();
     return { outcome: record.outcome, evidence: record.evidence, recordDir, answers: answered(record.answers) };
   } finally {
-    await context.storageState({ path: BROWSER_STATE }).catch(() => {});
-    await context.close().catch(() => {});
+    // Cookies only: storageState() opens a blank tab per visited site to read its storage.
+    await context.cookies().then((cookies) => writeFileSync(BROWSER_STATE, JSON.stringify({ cookies, origins: [] }))).catch(() => {});
+    // Kept open for the next role; a blank page between forms.
+    await page.goto('about:blank').catch(() => {});
   }
 }
 
@@ -663,11 +703,18 @@ function dropFromQueue(state, entry, handled) {
   state.queue = state.queue.filter((e) => e.url !== entry.url);
 }
 
-/** One candidate, start to finish. Returns its outcome; never lets a failure end the run. */
-async function tryOne(ctx, entry) {
-  const { state, run, rules, catalog, today, out, getBrowser } = ctx;
+/** Checks every candidate passes before a window opens. Returns an outcome to stop at, or null to go on. */
+async function prepare(ctx, entry) {
+  const { state, run, rules, catalog, out } = ctx;
   const name = `${entry.title} @ ${entry.company}`;
   if (run.pausedAts.includes(entry.ats)) return 'ats-paused';
+  // Closed postings are caught through the job site's API, before any window opens.
+  const live = await checkLivenessViaApi(entry.url).catch(() => null);
+  if (live?.result === 'expired') {
+    if (!run.dryRun) dropFromQueue(state, entry, { status: 'closed', evidence: `API: ${live.reason}` });
+    out.push(`- Trash, posting closed: ${name}`);
+    return 'closed';
+  }
   // Lever rejects this browser after the captcha. Those go to Claude in Chrome instead.
   if (entry.ats === 'lever' && process.env.AUTO_APPLY_LEVER !== 'playwright') {
     entry.status = 'chrome';
@@ -693,28 +740,42 @@ async function tryOne(ctx, entry) {
       return 'resume-failed';
     }
   }
+  return null;
+}
 
-  let res = await attempt(await getBrowser(), entry, rules, run.dryRun, run.haikuDown);
+/** A sent application: tracker, deck, queue. */
+async function recordSent(ctx, entry, res, how = '') {
+  const { state, run, today, out } = ctx;
+  run.sent.push(entry.url);
+  run.atsFails[entry.ats] = 0;
+  const tracked = recordTracker(entry, res.recordDir, today);
+  dropFromQueue(state, entry, { status: 'sent', record: res.recordDir });
+  const deck = loadDeck();
+  const card = deck.cards.find((c) => c.url === entry.url);
+  if (card) { card.state = 'shipped'; card.shippedAt = new Date().toISOString(); card.autoApplied = true; saveDeck(deck); }
+  await markProcessed(entry.url, 'auto-applied');
+  out.push(`- **Sent ${run.sent.length}/${run.target}:** ${entry.title} @ ${entry.company} (match ${entry.score}, ${res.answers} answers logged${how})${tracked ? '' : '. Tracker update failed, so add it by hand.'}`);
+  return 'sent';
+}
+
+/** One Greenhouse/Ashby/Lever candidate, start to finish. Returns its outcome; never lets a failure end the run. */
+async function tryOne(ctx, entry) {
+  const { state, run, rules, out } = ctx;
+  const name = `${entry.title} @ ${entry.company}`;
+  const stop = await prepare(ctx, entry);
+  if (stop) return stop;
+
+  const beforeSubmit = () => { run.tried[entry.url] = 'interrupted'; saveState(state); };
+  let res = await attempt(ctx.getPage, entry, rules, run.dryRun, run.haikuDown, beforeSubmit);
   if (res.outcome === 'auth') {
     // Haiku logged out mid-form. Nothing was clicked, so the same role goes again without it.
     run.haikuDown = true;
-    res = await attempt(await getBrowser(), entry, rules, run.dryRun, true);
+    res = await attempt(ctx.getPage, entry, rules, run.dryRun, true, beforeSubmit);
   }
   appendLog({ time: new Date().toISOString(), outcome: run.dryRun ? `dry-run:${res.outcome}` : res.outcome, company: entry.company, title: entry.title, url: entry.url, answers: res.answers, record: (res.recordDir || '').replace(`${ROOT}/`, '') });
   const checkedHash = answersHashOf(run.haikuDown);
 
-  if (res.outcome === 'sent') {
-    run.sent.push(entry.url);
-    run.atsFails[entry.ats] = 0;
-    const tracked = recordTracker(entry, res.recordDir, today);
-    dropFromQueue(state, entry, { status: 'sent', record: res.recordDir });
-    const deck = loadDeck();
-    const card = deck.cards.find((c) => c.url === entry.url);
-    if (card) { card.state = 'shipped'; card.shippedAt = new Date().toISOString(); card.autoApplied = true; saveDeck(deck); }
-    await markProcessed(entry.url, 'auto-applied');
-    out.push(`- **Sent ${run.sent.length}/${run.target}:** ${name} (match ${entry.score}, ${res.answers} answers logged)${tracked ? '' : '. Tracker update failed, so add it by hand.'}`);
-    return 'sent';
-  }
+  if (res.outcome === 'sent') return recordSent(ctx, entry, res);
   if (res.outcome === 'closed') {
     if (!run.dryRun) dropFromQueue(state, entry, { status: 'closed', record: res.recordDir, evidence: res.evidence });
     out.push(`- Trash, posting closed: ${name}`);
@@ -761,10 +822,122 @@ async function tryOne(ctx, entry) {
   return res.outcome === 'bot-check' ? 'bot-check' : 'form-issue';
 }
 
+// ── Workday: background windows ─────────────────────────────────────────────
+
+const WORKER = join(CODE, 'local', 'workday-try.mjs');
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const readRecord = (dir) => { try { return JSON.parse(readFileSync(join(dir, 'record.json'), 'utf8')); } catch { return null; } };
+
+/** Starts one Workday window as a background worker that outlives this step. */
+async function launchWorkday(ctx, entry) {
+  const { state, run, out } = ctx;
+  // Closed postings are caught through Workday's job API, before a window would take your focus.
+  if (await workdayPostingStatus(entry.url) === 'closed') {
+    if (!run.dryRun) dropFromQueue(state, entry, { status: 'closed', evidence: 'Workday API: posting removed' });
+    out.push(`- Trash, posting closed: ${entry.title} @ ${entry.company}`);
+    return 'closed';
+  }
+  const stop = await prepare(ctx, entry);
+  if (stop) return stop;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const recordDir = join(RECORDS, `${stamp}-${slug(entry.company)}-${hashOf(entry.url)}`);
+  mkdirSync(recordDir, { recursive: true });
+  const cvCopy = join(recordDir, `${loadProfile().fileStem}.pdf`);
+  copyFileSync(entry.cv, cvCopy);
+  const args = [WORKER, applyUrl(entry.url), '--company', entry.company, '--title', entry.title, '--cv', cvCopy, '--record', recordDir, '--no-tracker'];
+  if (run.dryRun) args.push('--stop-at-review');
+  if (run.haikuDown) args.push('--no-ai');
+  const logFd = openSync(join(recordDir, 'worker.log'), 'a');
+  const child = spawn(process.execPath, args, { cwd: CODE, detached: true, stdio: ['ignore', logFd, logFd], env: process.env });
+  closeSync(logFd);
+  child.unref();
+  run.workers[entry.url] = { pid: child.pid, recordDir, host: new URL(entry.url).hostname, startedAt: new Date().toISOString() };
+  out.push(`- Workday window started: ${entry.title} @ ${entry.company} (match ${entry.score}). It comes forward when it needs you.`);
+  return null;
+}
+
+/** A Workday worker finished (or died): file its outcome like any other attempt. */
+async function settleWorkday(ctx, entry, rec, recordDir) {
+  const { state, run, out } = ctx;
+  const name = `${entry.title} @ ${entry.company}`;
+  const outcome = rec?.outcome && rec.outcome !== 'started' ? rec.outcome : 'error';
+  const evidence = rec?.evidence || (rec ? 'The Workday window stopped unexpectedly' : 'The Workday worker never started');
+  const answers = (rec?.answers || []).filter((a) => a.answer).length;
+  appendLog({ time: new Date().toISOString(), outcome: run.dryRun ? `dry-run:${outcome}` : outcome, company: entry.company, title: entry.title, url: entry.url, answers, record: recordDir.replace(`${ROOT}/`, '') });
+  const checkedHash = answersHashOf(run.haikuDown);
+
+  if (outcome === 'sent') return recordSent(ctx, entry, { recordDir, answers }, ', submitted by you');
+  if (outcome === 'already-applied') {
+    // Submitted in an earlier window. Track it if nothing does yet; never send it again.
+    const tracked = (await isDuplicate(entry)) || recordTracker(entry, recordDir, ctx.today);
+    dropFromQueue(state, entry, { status: 'duplicate', record: recordDir, evidence });
+    out.push(`- Already applied on Workday: ${name}${tracked ? '' : '. Tracker update failed, so add it by hand.'}`);
+    return 'duplicate';
+  }
+  if (outcome === 'closed') {
+    if (!run.dryRun) dropFromQueue(state, entry, { status: 'closed', record: recordDir, evidence });
+    out.push(`- Trash, posting closed: ${name}`);
+    return 'closed';
+  }
+  if (outcome === 'review' && run.dryRun) {
+    run.sent.push(entry.url);
+    entry.status = 'ready';
+    entry.checkedWith = checkedHash;
+    out.push(`- Would send ${run.sent.length}/${run.target} (dry run, stopped at Review): ${name} (${answers} answers logged)`);
+    return 'would-send';
+  }
+  if (outcome === 'review') {
+    // Filled, and you chose not to submit (or closed the window). Your call stands.
+    dropFromQueue(state, entry, { status: 'not-submitted', record: recordDir, evidence });
+    out.push(`- Not submitted, your call: ${name}. ${evidence}`);
+    return 'not-submitted';
+  }
+  if (outcome === 'waiting') {
+    entry.status = 'waiting';
+    entry.blockers = (rec.blockers || []).filter((b) => b.required);
+    entry.preview = (rec.answers || []).filter((a) => a.answer).map((a) => ({ question: a.question, answer: a.answer, source: a.source }));
+    entry.checkedWith = checkedHash;
+    out.push(`- Irrelevant, couldn't fill: ${name} (${entry.blockers.length} question${entry.blockers.length === 1 ? '' : 's'})`);
+    return 'waiting';
+  }
+  if (outcome === 'unconfirmed') {
+    if (!run.dryRun) dropFromQueue(state, entry, { status: 'unconfirmed', record: recordDir, evidence });
+    out.push(`- NOT CONFIRMED, check before re-sending: ${name}. ${evidence}`);
+    return 'unconfirmed';
+  }
+  // Nothing was submitted (you click Submit on Workday), so it stays queued for the next engine.
+  entry.status = 'form-issue';
+  entry.issue = evidence;
+  entry.checkedWith = checkedHash;
+  if (outcome === 'form-error') {
+    run.atsFails.workday = (run.atsFails.workday || 0) + 1;
+    if (run.atsFails.workday >= ATS_BREAKER && !run.pausedAts.includes('workday')) {
+      run.pausedAts.push('workday');
+      out.push(`- Paused workday for the rest of this run: ${ATS_BREAKER} forms in a row got stuck, which points at the filler. The other ATSs keep going.`);
+    }
+  }
+  const label = { 'bot-check': 'security check', 'human-timeout': 'waited too long on a sign-in step', lost: 'got lost in Workday' }[outcome] || 'form could not be filled';
+  out.push(`- Skipped, ${label}: ${name}. ${evidence}`);
+  return outcome === 'bot-check' ? 'bot-check' : 'form-issue';
+}
+
+/** Files every Workday worker that has finished. */
+async function reapWorkday(ctx) {
+  const { state, run } = ctx;
+  for (const [url, w] of Object.entries(run.workers)) {
+    const rec = readRecord(w.recordDir);
+    if (!rec?.finishedAt && alive(w.pid)) continue;
+    delete run.workers[url];
+    const entry = state.queue.find((e) => e.url === url);
+    run.tried[url] = entry ? await settleWorkday(ctx, entry, rec, w.recordDir) : 'gone';
+    saveState(state);
+  }
+}
+
 const OUTCOME_LABELS = {
   waiting: 'waiting on your answer', 'form-issue': "form can't be auto-filled", 'bot-check': 'bot check',
   'form-error': 'rejected by the form', unconfirmed: 'not confirmed', duplicate: 'already tracked',
-  'resume-failed': 'resume failed', closed: 'posting closed', chrome: 'Lever, saved for Claude in Chrome', 'ats-paused': 'ATS paused', gone: 'removed from the queue', error: 'unexpected error',
+  'resume-failed': 'resume failed', closed: 'posting closed', 'not-submitted': 'not submitted at Review', interrupted: 'stopped right after Submit, check before re-sending', chrome: 'Lever, saved for Claude in Chrome', 'ats-paused': 'ATS paused', gone: 'removed from the queue', error: 'unexpected error',
 };
 
 export async function runStep({ dryRun = false } = {}) {
@@ -773,8 +946,14 @@ export async function runStep({ dryRun = false } = {}) {
   const key = dryRun ? 'dry' : 'real';
   state.runs = state.runs || {};
   const out = [];
+  // Every report line also goes to progress.log the moment it happens.
+  const pushOut = out.push.bind(out);
+  out.push = (...lines) => { for (const l of lines) progress(l); return pushOut(...lines); };
 
   let run = state.runs[key];
+  // A new run adopts Workday windows still open from the one it replaces, so what you
+  // submit there still reaches the tracker.
+  const leftOpen = run?.workers || {};
   if (run && Date.now() - Date.parse(run.startedAt) > RUN_STALE_MS) run = null;
   if (!run) {
     run = await startRun(state, started, dryRun, out);
@@ -783,6 +962,7 @@ export async function runStep({ dryRun = false } = {}) {
       console.log(`${out.join('\n')}\nCONTINUE`);
       return;
     }
+    run.workers = { ...leftOpen };
     state.runs[key] = run;
     saveState(state);
   }
@@ -802,30 +982,106 @@ export async function runStep({ dryRun = false } = {}) {
     },
   };
   ctx.getBrowser = ctx.getBrowser.bind(ctx);
+  // The one window this step's Greenhouse/Ashby forms share, opened only when nothing else has you.
+  ctx.getPage = async () => {
+    if (ctx.shared && !ctx.shared.page.isClosed()) return ctx.shared;
+    ctx.shared = await quietly(ROOT, 'opening the form window', async () => {
+      const browser = await ctx.getBrowser();
+      // Cookies only: restoring local storage opens a blank tab per saved site.
+      const c = await browser.newContext();
+      try { await c.addCookies(JSON.parse(readFileSync(BROWSER_STATE, 'utf8')).cookies || []); } catch { /* none saved yet */ }
+      const p = await c.newPage();
+      p.setDefaultTimeout(15000);
+      // Holds still while you've paused or a Workday window has you (its own captcha turn excepted).
+      setHold(p, () => isPaused(ROOT) || anotherProcessHasYou(ROOT));
+      return { context: c, page: p };
+    });
+    return ctx.shared;
+  };
 
+  run.workers = run.workers || {};
+  currentRun = run;
+  const deadline = started + STEP_BUDGET_MS;
+  stepDeadline = deadline;
+  const entryOf = (url) => state.queue.find((e) => e.url === url);
+  const untried = () => run.pool.filter((url) => !run.tried[url] && !run.workers[url]);
+  const settle = async (url, fn) => {
+    const entry = entryOf(url);
+    if (!entry) { run.tried[url] = 'gone'; return; }
+    try {
+      const outcome = await fn(entry);
+      if (outcome) run.tried[url] = outcome;
+    } catch (err) {
+      // Anything unexpected costs this one candidate, never the run.
+      run.tried[url] = 'error';
+      out.push(`- Skipped, unexpected error: ${entry.title} @ ${entry.company}. ${String(err?.message || err).split('\n')[0].slice(0, 200)}`);
+    }
+    saveState(state);
+  };
+
+  // Workday windows and the in-process forms run side by side. Best first in each lane.
   let outOfTime = false;
   try {
-    for (const url of run.pool) {
-      if (run.sent.length >= run.target) break;
-      if (run.tried[url]) continue;
-      if (Date.now() - started > STEP_BUDGET_MS) { outOfTime = true; break; }
-      const entry = state.queue.find((e) => e.url === url);
-      if (!entry) { run.tried[url] = 'gone'; continue; }
-      try {
-        run.tried[url] = await tryOne(ctx, entry);
-      } catch (err) {
-        // Anything unexpected costs this one candidate, never the run.
-        run.tried[url] = 'error';
-        out.push(`- Skipped, unexpected error: ${entry.title} @ ${entry.company}. ${String(err?.message || err).split('\n')[0].slice(0, 200)}`);
+    for (;;) {
+      await reapWorkday(ctx);
+      if (Date.now() > deadline) { outOfTime = true; break; }
+      // Paused: finish nothing new, start nothing new; keep collecting finished windows.
+      if (isPaused(ROOT)) {
+        if (!ctx.pauseSaid) { ctx.pauseSaid = true; progress('Paused. Nothing new starts until you resume (p, or local/apply.sh resume).'); }
+        await new Promise((r) => setTimeout(r, 3000));
+        continue;
       }
-      saveState(state);
+      if (ctx.pauseSaid) { ctx.pauseSaid = false; progress('Resumed.'); }
+      const inFlight = Object.keys(run.workers).length;
+      const enough = run.sent.length + inFlight >= run.target;
+      if (Date.now() > deadline) { outOfTime = true; break; }
+      let busy = false;
+
+      // Fill the Workday slots. A worker waits its turn for you, so they start right away.
+      if (!enough && !run.pausedAts.includes('workday')) {
+        for (const url of untried()) {
+          if (Object.keys(run.workers).length >= WORKDAY_PARALLEL || run.sent.length + Object.keys(run.workers).length >= run.target) break;
+          const entry = entryOf(url);
+          if (entry && entry.ats !== 'workday') continue;
+          // One window per employer: two would race to create or sign in to the same account.
+          const host = (() => { try { return new URL(url).hostname; } catch { return ''; } })();
+          if (entry && Object.values(run.workers).some((w) => w.host === host)) continue;
+          await settle(url, (e) => launchWorkday(ctx, e));
+          busy = true;
+        }
+      }
+
+      // One in-process form, while there's time for it to finish inside this step.
+      const next = enough || turnOwner(ROOT) ? null : untried().find((url) => entryOf(url)?.ats !== 'workday');
+      if (next && deadline - Date.now() > INPROCESS_TAIL_MS) {
+        await settle(next, (e) => tryOne(ctx, e));
+        continue;
+      }
+
+      const workdayLeft = !enough && !run.pausedAts.includes('workday') && untried().some((url) => entryOf(url)?.ats === 'workday');
+      const formsLeft = !enough && untried().some((url) => entryOf(url)?.ats !== 'workday');
+      if (!Object.keys(run.workers).length && !workdayLeft && !formsLeft) break; // finished
+      if (!busy) await new Promise((r) => setTimeout(r, 5000));
+    }
+    // Paused or gone candidates that never started still count as tried.
+    if (!Object.keys(run.workers).length) {
+      for (const url of untried()) {
+        const entry = entryOf(url);
+        if (!entry) run.tried[url] = 'gone';
+        else if (run.pausedAts.includes(entry.ats)) run.tried[url] = 'ats-paused';
+      }
     }
   } finally {
     await ctx.browser?.close().catch(() => {});
+    saveState(state);
   }
 
+  const working = Object.values(run.workers).length;
+  if (working && !outOfTime) outOfTime = true;
+  const finishedEarly = !outOfTime && run.sent.length < run.target && untried().length;
+  if (finishedEarly) outOfTime = true;
   if (outOfTime) {
-    out.push(`\n${dryRun ? 'Would send' : 'Sent'} ${run.sent.length} of ${run.target} so far; tried ${Object.keys(run.tried).length} of ${run.pool.length} candidates.`);
+    out.push(`\n${dryRun ? 'Would send' : 'Sent'} ${run.sent.length} of ${run.target} so far; tried ${Object.keys(run.tried).length} of ${run.pool.length} candidates.${working ? ` ${working} Workday window${working === 1 ? '' : 's'} still open, waiting on you or still filling.` : ''}`);
     saveState(state);
     console.log(`${out.join('\n')}\nCONTINUE`);
     return;
@@ -858,7 +1114,7 @@ export async function runStep({ dryRun = false } = {}) {
 
 // ── Lists: relevant / irrelevant / trash ─────────────────────────────────────
 
-const IRRELEVANT_HANDLED = new Set(['bot-check', 'form-error', 'unconfirmed']);
+const IRRELEVANT_HANDLED = new Set(['bot-check', 'form-error', 'unconfirmed', 'not-submitted']);
 export function buildLists(state) {
   const lists = { relevant: [], irrelevant: [], trash: [] };
   for (const t of Object.values(state.triage || {})) lists[t.list].push(t);
