@@ -3,6 +3,9 @@
 #   local/apply.sh          normal run (match floor 60)
 #   local/apply.sh 50       one-off lower match floor
 #   local/apply.sh scan     rescan portals first, then run
+#   local/apply.sh goal     goal resumes: bullets rewritten toward each posting's keywords,
+#                           fact gate off (names, dates, employers and numbers stay from cv.md)
+#   Arguments combine in any order: local/apply.sh scan goal 50
 #   local/apply.sh pause    pause a running run (from another terminal)
 #   local/apply.sh resume   resume it
 #   local/apply.sh stop     stop everything: the run and every Workday window
@@ -52,12 +55,22 @@ finish() {
 quit() { echo "\nStopping everything (the run and every Workday window)..."; finish; exit 130; }
 trap quit INT TERM HUP
 
-if [[ "$1" == scan ]]; then
-  echo "Scanning portals..."
-  node scan.mjs | tail -5
-  shift
+DO_SCAN=""
+for arg in "$@"; do
+  case "$arg" in
+    scan) DO_SCAN=1 ;;
+    goal) export AUTO_APPLY_GOAL_RESUME=1 ;;
+    <->) export AUTO_APPLY_MIN_SCORE="$arg" ;;
+    *) echo "Unknown argument: $arg (expected scan, goal or a number)"; exit 1 ;;
+  esac
+done
+if [[ -n "$DO_SCAN" ]]; then
+  # Streams in the background: applying starts on the first batch's finds.
+  echo "Scanning portals in the background (progress: $DIR/scan-stream.log)..."
+  nohup node local/scan-stream.mjs >> "$DIR/scan-stream.log" 2>&1 < /dev/null &
+  sleep 2
 fi
-[[ -n "$1" ]] && export AUTO_APPLY_MIN_SCORE="$1"
+[[ -n "$AUTO_APPLY_GOAL_RESUME" ]] && echo "Goal resumes ON: tailored toward each posting, fact gate off."
 
 echo "Running. Keys: p = pause/resume, q = stop everything. Progress shows below.\n"
 while true; do

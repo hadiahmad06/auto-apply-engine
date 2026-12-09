@@ -39,7 +39,7 @@ const flag = (name) => args.includes(name);
 const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
 const url = args.find((a) => /^https?:\/\//.test(a));
 if (!url || !isWorkday(url)) {
-  console.error('Usage: node local/workday-try.mjs <workday-posting-url> [--company Name] [--title Role] [--cv file.pdf] [--record dir] [--no-tracker] [--stop-at-review] [--no-ai] [--submit]');
+  console.error('Usage: node local/workday-try.mjs <workday-posting-url> [--company Name] [--title Role] [--cv file.pdf] [--record dir] [--no-tracker] [--stop-at-review] [--no-ai] [--goal-resume] [--submit]');
   process.exit(2);
 }
 
@@ -87,7 +87,7 @@ const recordDir = opt('--record') ? resolve(opt('--record')) : join(DIR, 'record
 mkdirSync(recordDir, { recursive: true });
 const record = {
   company, role: opt('--title') || '', url, ats: 'workday', dryRun: flag('--stop-at-review'), pid: process.pid,
-  resume: cvPdf, startedAt: new Date().toISOString(), outcome: 'started', answers: [], blockers: [],
+  resume: cvPdf, goalResume: flag('--goal-resume'), startedAt: new Date().toISOString(), outcome: 'started', answers: [], blockers: [],
 };
 const save = () => writeFileSync(join(recordDir, 'record.json'), JSON.stringify(record, null, 2));
 
