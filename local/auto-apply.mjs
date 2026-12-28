@@ -47,7 +47,7 @@ import { decide, loadRules } from './auto-apply-answers.mjs';
 import { loadProfile } from './profile.mjs';
 import { AuthError, askHaiku, parseJson, usage } from './auto-apply-llm.mjs';
 import { SUCCESS, SUCCESS_URL, dismissCookieBanner, fillForm, hasVisibleChallenge, submitForm } from './auto-apply-forms.mjs';
-import { anotherProcessHasYou, emailBaseline, humanLane, isPaused, progress, quietly, setHold, setProgressRoot, turnOwner } from './auto-apply-human.mjs';
+import { anotherProcessHasYou, clearLive, emailBaseline, humanLane, isPaused, progress, quietly, setHold, setLive, setProgressRoot, turnOwner } from './auto-apply-human.mjs';
 import { isWorkday, workdayPostingStatus, workdayPostingUrl } from './auto-apply-workday.mjs';
 import { loadDeck, markProcessed, rebuild, saveDeck } from './deck.mjs';
 import { scanStatus } from './scan-stream.mjs';
@@ -56,7 +56,7 @@ const CODE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ROOT = getCareerOpsRoot();
 setProgressRoot(ROOT);
 // Status lines: progress.log under apply.sh (it shows them live), stderr otherwise.
-const note = (msg) => { progress(msg); if (!process.env.AUTO_APPLY_PROGRESS) console.error(msg); };
+const note = (msg) => { progress(msg); setLive({ phase: msg }); if (!process.env.AUTO_APPLY_PROGRESS) console.error(msg); };
 const DIR = join(ROOT, 'data', 'auto-apply');
 const STATE = join(DIR, 'state.json');
 const ANSWERS = join(DIR, 'answers.yml');
@@ -656,6 +656,7 @@ async function attempt(getPage, entry, rules, dryRun, noAi = false, beforeSubmit
     const cvCopy = join(recordDir, `${loadProfile().fileStem}.pdf`);
     if (entry.cv) copyFileSync(entry.cv, cvCopy);
     record.resume = entry.cv ? cvCopy : null;
+    setLive({ step: 'Opening the form' });
     await page.goto(record.formUrl, { waitUntil: 'networkidle', timeout: 45000 }).catch(() => {});
     await page.waitForTimeout(800);
     await dismissCookieBanner(page);
@@ -673,6 +674,7 @@ async function attempt(getPage, entry, rules, dryRun, noAi = false, beforeSubmit
 
     const jd = existsSync(jdPath(entry.url)) ? readFileSync(jdPath(entry.url), 'utf8') : '';
     const ai = noAi ? null : makeAnswerer(ROOT, { company: entry.company, title: entry.title, location: entry.location, jd });
+    setLive({ step: 'Filling the form' });
     const { answers, blockers } = await fillForm(page, { rules, company: entry.company, title: entry.title, cvPdf: cvCopy, ai });
     record.answers = answers;
     record.blockers = blockers;
@@ -699,6 +701,7 @@ async function attempt(getPage, entry, rules, dryRun, noAi = false, beforeSubmit
     // The record is on disk before the click, so a crash can't lose what was said,
     // and the run marks this role as tried, so Ctrl+C right after the click can't send it twice.
     save();
+    setLive({ step: 'Submitting' });
     beforeSubmit();
     const humanOn = !process.env.AUTO_APPLY_HEADLESS && process.env.AUTO_APPLY_HUMAN !== '0';
     const baseline = humanOn && atsOf(entry.url) === 'greenhouse' ? emailBaseline(ROOT) : null;
@@ -1038,6 +1041,16 @@ async function settleWorkday(ctx, entry, rec, recordDir) {
     out.push(`- NOT CONFIRMED, check before re-sending: ${name}. ${evidence}`);
     return 'unconfirmed';
   }
+  if (outcome === 'stopped') {
+    // You stopped the run, which closed this window: not a decision about this role.
+    out.push(`- Stopped with the run: ${name}. It stays queued for the next run.`);
+    return 'stopped';
+  }
+  if (outcome === 'unavailable') {
+    // An outage, not a form problem: stays ready for the next run.
+    out.push(`- Workday is down for maintenance: ${name}. It stays queued for the next run.`);
+    return 'unavailable';
+  }
   // Nothing was submitted (you click Submit on Workday), so it stays queued for the next engine.
   entry.status = 'form-issue';
   entry.issue = evidence;
@@ -1054,6 +1067,12 @@ async function settleWorkday(ctx, entry, rec, recordDir) {
   return outcome === 'bot-check' ? 'bot-check' : 'form-issue';
 }
 
+/** Files a candidate's outcome, and when, so the dashboard can list the latest first. */
+function markTried(run, url, outcome) {
+  run.tried[url] = outcome;
+  (run.triedAt ||= {})[url] = new Date().toISOString();
+}
+
 /** Files every Workday worker that has finished. */
 async function reapWorkday(ctx) {
   const { state, run } = ctx;
@@ -1062,7 +1081,7 @@ async function reapWorkday(ctx) {
     if (!rec?.finishedAt && alive(w.pid)) continue;
     delete run.workers[url];
     const entry = state.queue.find((e) => e.url === url);
-    run.tried[url] = entry ? await settleWorkday(ctx, entry, rec, w.recordDir) : 'gone';
+    markTried(run, url, entry ? await settleWorkday(ctx, entry, rec, w.recordDir) : 'gone');
     saveState(state);
   }
 }
@@ -1095,6 +1114,7 @@ export async function runStep({ dryRun = false } = {}) {
       console.log(`${out.join('\n')}\nCONTINUE`);
       return;
     }
+    clearLive();
     run.workers = { ...leftOpen };
     state.runs[key] = run;
     saveState(state);
@@ -1121,7 +1141,8 @@ export async function runStep({ dryRun = false } = {}) {
     ctx.shared = await quietly(ROOT, 'opening the form window', async () => {
       const browser = await ctx.getBrowser();
       // Cookies only: restoring local storage opens a blank tab per saved site.
-      const c = await browser.newContext();
+      // Real window size (see workday-try.mjs): a fixed viewport breaks captcha grids.
+      const c = await browser.newContext(process.env.AUTO_APPLY_HEADLESS ? {} : { viewport: null });
       try { await c.addCookies(JSON.parse(readFileSync(BROWSER_STATE, 'utf8')).cookies || []); } catch { /* none saved yet */ }
       const p = await c.newPage();
       p.setDefaultTimeout(15000);
@@ -1141,13 +1162,16 @@ export async function runStep({ dryRun = false } = {}) {
   const settle = async (url, fn) => {
     const entry = entryOf(url);
     if (!entry) { run.tried[url] = 'gone'; return; }
+    setLive({ company: entry.company, title: entry.title, step: 'Getting the resume ready', phase: '' });
     try {
       const outcome = await fn(entry);
-      if (outcome) run.tried[url] = outcome;
+      if (outcome) markTried(run, url, outcome);
     } catch (err) {
       // Anything unexpected costs this one candidate, never the run.
-      run.tried[url] = 'error';
+      markTried(run, url, 'error');
       out.push(`- Skipped, unexpected error: ${entry.title} @ ${entry.company}. ${String(err?.message || err).split('\n')[0].slice(0, 200)}`);
+    } finally {
+      clearLive();
     }
     saveState(state);
   };
@@ -1163,6 +1187,7 @@ export async function runStep({ dryRun = false } = {}) {
       if (Date.now() - lastAbsorb > 30_000) {
         lastAbsorb = Date.now();
         await absorbNew(ctx, Math.min(deadline - INPROCESS_TAIL_MS, Date.now() + 2 * 60 * 1000));
+        clearLive();
       }
       // Paused: finish nothing new, start nothing new; keep collecting finished windows.
       if (isPaused(ROOT)) {
@@ -1203,6 +1228,7 @@ export async function runStep({ dryRun = false } = {}) {
         // Pool empty but the scan is still reading boards: wait for its next batch.
         if (scanStatus().running || pipelineMtime() !== ctx.pipelineSeen) {
           if (!ctx.waitSaid) { ctx.waitSaid = true; progress('Pool done for now; waiting on the scan for more roles.'); }
+          setLive({ phase: 'Everything so far is done. Waiting for the scan to find more roles.' });
           lastAbsorb = 0;
           await new Promise((r) => setTimeout(r, 15_000));
           continue;
@@ -1369,7 +1395,16 @@ function showLog(filter) {
 async function main() {
   const [cmd, arg] = process.argv.slice(2);
   switch (cmd) {
-    case 'run': await runStep({ dryRun: process.argv.includes('--dry-run') }); break;
+    case 'run':
+      // Without the browser every window dies at launch and each role is filed
+      // as a form issue; stop once, with the fix, instead of burning the queue.
+      if (!existsSync(chromium.executablePath())) {
+        console.log('Playwright\'s browser is not installed, so no application window can open.\nRun: npx playwright install chromium\nThen start /auto-apply again. Nothing was tried.');
+        process.exitCode = 1;
+        break;
+      }
+      await runStep({ dryRun: process.argv.includes('--dry-run') });
+      break;
     case 'queue':
       if (arg === 'clear') queueClear();
       else await queueShow(process.argv.slice(4).join(' '));

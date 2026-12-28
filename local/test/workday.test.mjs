@@ -15,7 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { classify, cvExperience, dateParts, drive, workdayApiUrl, postingStatusOf, fillPage, fitValue, readPage, releaseTurn, repairInvalid, touchTurn, tryTakeTurn, turnOwner, workdayPostingUrl, isWorkday } from '../auto-apply-workday.mjs';
 import { applyUrl, atsOf } from '../auto-apply.mjs';
-import { loadRules } from '../auto-apply-answers.mjs';
+import { decide, loadRules } from '../auto-apply-answers.mjs';
+import { loadProfile } from '../profile.mjs';
 import { DECLINE } from '../auto-apply-forms.mjs';
 import { decodeMail, extractWorkdayVerification, quietly, setHold } from '../auto-apply-human.mjs';
 import { generatePassword } from '../workday-password.mjs';
@@ -49,6 +50,7 @@ const CAPTURED = {
   'already-applied': 'applied',
   cloudflare: 'bot-check',
   'forgot-password': 'forgot-password',
+  maintenance: 'unavailable',
 };
 
 for (const [name, expected] of Object.entries(CAPTURED)) {
@@ -361,6 +363,117 @@ test('a click-to-open list is answered, and the phone code chip is never touched
   assert.deepEqual(blockers, []);
   assert.equal(await page.locator('[data-automation-id="formField-source"] [data-automation-id="selectedItem"]').innerText(), 'Other');
   assert.equal(await page.locator('[data-automation-id="formField-phoneCode"] [data-automation-id="selectedItem"]').count(), 1);
+});
+
+// ── Travelling: Workday preselects the country the browser is in ─────────────
+
+// Country, phone code and state as Workday draws them; changing the country redraws the state.
+const travelForm = (country, code) => `<div data-automation-id="applyFlowPage">${bar('My Information')}
+    <div data-automation-id="formField-country"><label for="c">Country*</label><button id="c" aria-haspopup="listbox" aria-required="true">${country}</button></div>
+    <div id="region"></div>
+    <div data-automation-id="formField-countryPhoneCode"><label for="pc">Country Phone Code*</label>
+      <div data-automation-id="multiselectInputContainer"><input id="pc" data-uxi-widget-type="selectinput" aria-required="true">
+        <ul id="chips"><li data-automation-id="selectedItem" role="option"><i data-automation-id="DELETE_charm" style="display:inline-block;width:9px;height:9px" onclick="this.parentElement.remove()"></i>${code}</li></ul></div></div>
+    <ul role="listbox" id="list"></ul>
+    <button data-automation-id="pageFooterNextButton" onclick="window.next?.()">Save and Continue</button></div>
+    <script>{
+      const list = document.getElementById('list');
+      const show = (items, choose) => { list.innerHTML = ''; for (const t of items) { const li = document.createElement('li'); li.setAttribute('role', 'option'); li.textContent = t; li.onclick = () => { list.innerHTML = ''; choose(t); }; list.append(li); } };
+      const c = document.getElementById('c');
+      const region = () => { document.getElementById('region').innerHTML = /America/.test(c.textContent) ? '<div data-automation-id="formField-countryRegion"><label for="s">State*</label><button id="s" aria-haspopup="listbox" aria-required="true">Select One</button></div>' : '';
+        const s = document.getElementById('s'); if (s) s.onclick = () => show(['Alabama', 'Minnesota', 'Wisconsin'], (t) => { s.textContent = t; }); };
+      c.onclick = () => show(['Pakistan', 'United States Minor Outlying Islands', 'United States of America'], (t) => { c.textContent = t; region(); });
+      document.getElementById('pc').onclick = () => show(['Pakistan (+92)', 'United States Minor Outlying Islands (+1)', 'United States of America (+1)'], (t) => { const li = document.createElement('li'); li.setAttribute('data-automation-id', 'selectedItem'); li.setAttribute('role', 'option'); li.textContent = t; document.getElementById('chips').append(li); });
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape') list.innerHTML = ''; });
+      region();
+    }</script>`;
+const US = { location: { country: 'United States', timezone: 'America/Chicago' }, candidate: { location: 'Minneapolis, MN' } };
+
+test('Workday\'s own country never stands: country, phone code and state come from the profile', async () => {
+  Object.assign(loadProfile(), US);
+  await load(travelForm('Pakistan', 'Pakistan (+92)'));
+  const log = [];
+  assert.deepEqual(await fillPage(page, { rules: [], company: 'Acme', title: 'Intern', step: 'My Information' }, log), []);
+  const got = Object.fromEntries((await readPage(page)).map((q) => [q.label, q.value]));
+  assert.equal(got.Country, 'United States of America');
+  assert.equal(got.State, 'Minnesota');
+  assert.match(got['Country Phone Code'], /United States of America \(\+1\)$/);
+  assert.doesNotMatch(got['Country Phone Code'], /Pakistan/);
+  assert.match(log.find((a) => a.question === 'Country').source, /replaced "Pakistan"/);
+});
+
+test('a country that cannot be corrected stops the application', async () => {
+  Object.assign(loadProfile(), US);
+  await load(travelForm('Pakistan', 'United States of America (+1)').replace(", 'United States of America'], (t) => { c.", '], (t) => { c.'));
+  const blockers = await fillPage(page, { rules: [], company: 'Acme', title: 'Intern', step: 'My Information' }, []);
+  assert.deepEqual(blockers.map((b) => [b.label, b.required]), [['Country', true]]);
+});
+
+test('an older draft at Review with the wrong country goes back and is corrected', async () => {
+  Object.assign(loadProfile(), US);
+  const ctx = await browser.newContext();
+  const pg = await ctx.newPage();
+  let country = 'Pakistan';
+  await pg.route('**/*', (route) => {
+    const u = new URL(route.request().url());
+    if (u.searchParams.get('c')) country = u.searchParams.get('c');
+    const info = travelForm(country, 'United States of America (+1)').replace('<script>{', "<script>{window.next = () => { location.href = '/review?c=' + encodeURIComponent(document.getElementById('c').textContent); };");
+    const review = `<div data-automation-id="applyFlowPage">${bar('Review')}<h3>Address</h3><p>1 Main St</p><p>${country}</p><h3>Phone</h3><button data-automation-id="pageFooterBackButton" onclick="location.href='/info'">Back</button><button data-automation-id="pageFooterNextButton">Submit</button></div>`;
+    return route.fulfill({ contentType: 'text/html', body: u.pathname === '/info' ? info : review });
+  });
+  const res = await drive(pg, { url: 'https://acme.wd1.myworkdayjobs.com/x/job/y/z_R1', root: turnRoot(), rules: [], company: 'Acme', title: 'Intern', dryRun: true, reviewWaitMs: 0, tickMs: 100, recordDir: '', io: { say() {}, notify() {}, hasPassword: () => false } });
+  await ctx.close();
+  assert.equal(res.outcome, 'review');
+  assert.equal(country, 'United States of America');
+});
+
+// ── Major: Electrical Engineering is the hard default ───────────────────────
+
+const majorRules = () => rulesFrom(`rules:
+  - id: major
+    q: '^discipline\\b|\\bmajor\\b|field of study'
+    answer: Computer Science and Electrical Engineering
+    must: 'electrical|\\beecs\\b|\\bece\\b'
+    search: Electrical
+    choose: ['electrical engineering.*and.*computer science', '^electrical engineering$', '^electrical engineering\\b', '^electrical (and|&) computer engineering', 'electrical', '^computer engineering$', '^computer science$', '^computer (and|&) information sciences?$']
+    choose_all: ['^computer science$', '^electrical engineering$']
+    source: test
+`);
+// A Field of Study prompt that, like Workday's, picks a lone search result by itself.
+const majorPrompt = (all, chips = [], { multi = false, delay = 50 } = {}) => `<div data-automation-id="applyFlowPage">${bar('Application Questions')}
+    <div data-automation-id="formField-fos"><label for="f">Field of Study*</label><div data-automation-id="multiselectInputContainer">
+      <input id="f" data-uxi-widget-type="selectinput" aria-required="true"><ul id="chips"></ul></div></div><ul role="listbox" id="list"></ul></div>
+    <script>{
+      const all = ${JSON.stringify(all)}; const f = document.getElementById('f'); const list = document.getElementById('list'); const chips = document.getElementById('chips');
+      const add = (t) => { ${multi ? '' : "chips.innerHTML = '';"} const li = document.createElement('li'); li.setAttribute('data-automation-id', 'selectedItem'); li.setAttribute('role', 'option'); li.innerHTML = '<i data-automation-id="DELETE_charm" style="display:inline-block;width:9px;height:9px"></i>' + t; li.firstChild.onclick = () => li.remove(); chips.append(li); list.innerHTML = ''; };
+      const show = (items) => { list.innerHTML = ''; for (const t of items) { const li = document.createElement('li'); li.setAttribute('role', 'option'); li.textContent = t; li.onclick = () => add(t); list.append(li); } };
+      f.addEventListener('click', () => show(all.slice(0, 2)));
+      f.addEventListener('keydown', (e) => { if (e.key !== 'Enter') return; const hits = all.filter((t) => t.toLowerCase().includes(f.value.toLowerCase())); setTimeout(() => (hits.length === 1 ? add(hits[0]) : show(hits)), ${delay}); });
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape') list.innerHTML = ''; });
+      ${JSON.stringify(chips)}.forEach(add);
+    }</script>`;
+const LIST = ['Accounting', 'Aviation Computer Science', 'Computer Science', 'Computer and Information Science', 'Electrical Technology'];
+for (const [name, all, chips, opts, want] of [
+  ['a lone result Workday picks by itself is the answer, even on a slow connection', [...LIST, 'Electrical Engineering'], [], { multi: true, delay: 3000 }, 'Electrical Engineering'],
+  ['Computer Science from an earlier application is replaced', [...LIST, 'Electrical Engineering'], ['Computer Science'], {}, 'Electrical Engineering'],
+  ['both majors may stand together, nothing else beside them', [...LIST, 'Electrical Engineering'], ['Accounting', 'Computer Science'], { multi: true }, 'Computer Science, Electrical Engineering'],
+  ['a combined major stands', [...LIST, 'Electrical Engineering and Computer Science', 'Electrical Engineering'], ['Electrical Engineering and Computer Science'], {}, 'Electrical Engineering and Computer Science'],
+  ['without any electrical option, one computing major at most', ['Accounting', 'Computer Science', 'History'], [], { multi: true }, 'Computer Science'],
+]) {
+  test(`major: ${name}`, async () => {
+    await load(majorPrompt(all, chips, opts));
+    assert.deepEqual(await fillPage(page, { rules: majorRules(), company: 'Acme', title: 'Software Intern', step: 'Application Questions' }, []), []);
+    assert.equal((await readPage(page))[0].value, want);
+  });
+}
+
+test('major: dropdowns and checkboxes pick Electrical Engineering even when several options match', () => {
+  const rules = majorRules();
+  const ask = (kind, options) => decide(rules, { label: 'What is your major?', kind, required: true, options }, { company: 'Acme', title: 'Software Intern' }).value;
+  assert.equal(ask('select', ['Computer Science', 'Electrical Engineering - Power', 'Electrical Engineering - Systems']), 'Electrical Engineering - Power');
+  assert.equal(ask('radio', ['Computer Science', 'Electrical Engineering']), 'Electrical Engineering');
+  assert.deepEqual(ask('checkbox-group', ['Computer Science', 'Electrical Engineering', 'Other']), ['Computer Science', 'Electrical Engineering']);
+  assert.equal(ask('checkbox-group', ['Computer Science', 'Electrical & Computer Engineering']), 'Electrical & Computer Engineering');
 });
 
 // ── /auto-apply: Workday windows side by side, one asking you at a time ──────

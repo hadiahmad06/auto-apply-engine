@@ -13,7 +13,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const WAIT_MS = Number(process.env.AUTO_APPLY_HUMAN_WAIT_MS) || 5 * 60 * 1000;
@@ -54,9 +54,55 @@ export function progress(msg) {
   try { mkdirSync(autoDir(progressRoot), { recursive: true }); appendFileSync(join(autoDir(progressRoot), 'progress.log'), `${lines}\n`); } catch { /* progress is best effort */ }
 }
 
+// ── What each process is doing right now, for the dashboard (local/apply-tui.mjs) ──
+// One small file per process in data/auto-apply/live/, named by its pid, so a process
+// that dies takes its line off the screen without anyone cleaning up.
+//   { pid, company, title, label, step, phase, waiting, need: { text, code }, at }
+
+export const liveDir = (root) => join(autoDir(root), 'live');
+let live = null;
+
+/** Merges fields into this process's live status. */
+export function setLive(fields) {
+  if (!progressRoot) return;
+  live = { ...(live || { pid: process.pid }), ...fields, at: Date.now() };
+  try {
+    const dir = liveDir(progressRoot);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${process.pid}.json`);
+    writeFileSync(`${file}.tmp`, JSON.stringify(live));
+    renameSync(`${file}.tmp`, file); // never half-written when the dashboard reads it
+  } catch { /* the dashboard is best effort */ }
+}
+
+/** This process is between applications. */
+export function clearLive() {
+  if (!live) return;
+  live = null;
+  try { rmSync(join(liveDir(progressRoot), `${process.pid}.json`), { force: true }); } catch { /* best effort */ }
+}
+
+/** Keeps the live status in step with what a Workday window says. Lines start with its label. */
+function followLive(msg) {
+  if (!live?.label) return;
+  const text = String(msg).trim();
+  const ask = text.match(/^>>> (?:YOUR TURN|READY) at /);
+  if (ask) {
+    const rest = text.slice(ask[0].length);
+    if (rest.startsWith(`${live.label}: `)) setLive({ need: { text: rest.slice(live.label.length + 2) }, waiting: false });
+    return;
+  }
+  if (!text.startsWith(live.label)) return;
+  const rest = text.slice(live.label.length);
+  const state = rest.match(/^ \[([\w-]+)\] ?(.*)$/);
+  if (state) setLive({ state: state[1], step: state[2], need: null, waiting: false });
+  else if (rest.startsWith(': waiting for your turn')) setLive({ waiting: true });
+}
+
 /** Live line for you: progress.log under apply.sh, else straight to the terminal. */
 export function say(msg) {
   progress(msg);
+  followLive(msg);
   if (process.env.AUTO_APPLY_PROGRESS) return;
   try { const fd = openSync('/dev/tty', 'w'); writeSync(fd, `${msg}\n`); } catch { process.stderr.write(`${msg}\n`); }
 }
@@ -269,6 +315,7 @@ export function touchTurn(root, who) {
 export function releaseTurn(root, who) {
   const owner = readOwner(root);
   if (owner && owner.pid === process.pid && (!who || owner.who === who)) rmSync(turnDir(root), { recursive: true, force: true });
+  if (live?.need || live?.waiting) setLive({ need: null, waiting: false });
 }
 
 /** Waits for the turn, up to maxWaitMs. True once held. */
@@ -337,6 +384,7 @@ export function setHold(page, shouldWait) {
 export async function humanLane(page, { root, company, title, kind, baseline, isDone, turnWaitMs = TURN_WAIT_MS }) {
   // Wait while another window has you (a Workday Review, a password), then come forward.
   const who = `${company}: ${title}`;
+  setLive({ waiting: true });
   if (!(await waitForTurn(root, who, turnWaitMs))) {
     return { outcome: 'bot-check', evidence: `${kind}; another window had your attention the whole ${Math.round(turnWaitMs / 1000)} s it could wait` };
   }
@@ -351,6 +399,12 @@ async function laneWithTurn(page, { root, company, title, kind, baseline, isDone
   await page.bringToFront().catch(() => {});
   const emailCode = /code/i.test(kind);
   say(`\n>>> YOUR TURN: ${title} @ ${company}. ${emailCode ? 'Greenhouse emailed a security code.' : 'Solve the captcha in the open window, then Submit.'}`);
+  setLive({
+    waiting: false,
+    need: { text: !emailCode ? 'Solve the captcha in the open window, then click Submit.'
+      : creds(root) ? 'Greenhouse is emailing you a security code. It shows up here in a few seconds.'
+        : 'Greenhouse emailed you a security code. Copy it from your inbox into the open window, then click Submit.' },
+  });
   notify(`Your turn: ${company}`, emailCode ? 'Fetching the security code from your email...' : 'Captcha in the open window. Solve it and Submit.');
   if (emailCode && !creds(root)) say('    (No Gmail app password in .env, so grab the code from your inbox.)');
 
@@ -369,6 +423,7 @@ async function laneWithTurn(page, { root, company, title, kind, baseline, isDone
         if (shown) markUsed(root, shown.uid, shown.code);
         shown = found;
         spawnSync('pbcopy', { input: found.code });
+        setLive({ need: { text: 'Paste this code into the first box (already copied), then click Submit:', code: found.code } });
         say(`    CODE: ${found.code}  (copied, paste into the first box)`);
         say(`    ${[...found.code].map((ch, i) => `Box ${i + 1}: ${ch}`).join('   ')}`);
         notify(`${company} code: ${found.code}`, 'Copied. Paste it into the first box, then Submit.');

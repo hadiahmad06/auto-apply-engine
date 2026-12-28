@@ -9,6 +9,11 @@ article-digest.md
 /*.[pP][dD][fF]
 /*.[dD][oO][cC][xX]
 local/
+# This fork tracks its own engine in local/. The upstream rule above stays because
+# an update appends any missing upstream rule at the end, where it would win again.
+!local/
+# Backups of engine state hold personal data.
+local/.bak/
 # Data-root marker (DATA_CONTRACT.md "Custom Data Directory"). It holds a path
 # on this machine only, so committing it would point every other clone at a
 # directory that does not exist there.

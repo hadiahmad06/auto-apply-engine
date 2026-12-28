@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Application Insights</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+:root{--bg:#f7f7f5;--card:#fff;--ink:#1d1d1b;--mute:#6b6b66;--line:#e4e4df;--reach:#c2410c;--target:#2563eb;--safety:#16a34a;--none:#9ca3af}
+@media (prefers-color-scheme:dark){:root{--bg:#141413;--card:#1f1f1d;--ink:#ecece8;--mute:#9b9b94;--line:#33332f}}
+*{box-sizing:border-box}body{margin:0;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{padding:16px;display:flex;flex-wrap:wrap;gap:10px;align-items:end;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:1000}
+h1{font-size:18px;margin:0 16px 0 0}label{display:flex;flex-direction:column;font-size:11px;color:var(--mute);gap:2px}
+select,input{font:inherit;padding:4px 6px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+main{padding:16px;display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;min-width:0}.card h2{font-size:13px;margin:0 0 8px;color:var(--mute);font-weight:600}
+.wide{grid-column:1/-1}#map{height:420px;border-radius:8px}
+.kpis{display:flex;gap:24px;flex-wrap:wrap}.kpi b{display:block;font-size:24px}.kpi span{font-size:12px;color:var(--mute)}
+table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line)}th{cursor:pointer;color:var(--mute)}
+.tbl{max-height:420px;overflow:auto}.pill{padding:1px 6px;border-radius:9px;color:#fff;font-size:11px}
+</style></head><body>
+<header>
+  <h1>Application Insights</h1>
+  <label>From<input type="date" id="from"></label>
+  <label>To<input type="date" id="to"></label>
+  <label>Status<select id="status"><option value="">All</option></select></label>
+  <label>Tier<select id="tier"><option value="">All</option><option>reach</option><option>target</option><option>safety</option></select></label>
+  <label>Category<select id="category"><option value="">All</option></select></label>
+  <label>Source<select id="source"><option value="">All</option></select></label>
+  <label>Resume<select id="resume"><option value="">All</option></select></label>
+</header>
+<main>
+  <div class="card wide"><div class="kpis" id="kpis"></div></div>
+  <div class="card wide"><h2>Where you're applying (dot color = tier, size = pay)</h2><div id="map"></div></div>
+  <div class="card"><h2>Reach / target / safety</h2><canvas id="cTier"></canvas></div>
+  <div class="card"><h2>Applications per week</h2><canvas id="cTime"></canvas></div>
+  <div class="card"><h2>Avg pay by tier ($/hr)</h2><canvas id="cPayTier"></canvas></div>
+  <div class="card"><h2>Top states / regions</h2><canvas id="cState"></canvas></div>
+  <div class="card"><h2>Category</h2><canvas id="cCat"></canvas></div>
+  <div class="card"><h2>Status</h2><canvas id="cStatus"></canvas></div>
+  <div class="card wide"><h2>Applications sorted by pay (hollow = estimated)</h2><canvas id="cPay" height="90"></canvas></div>
+  <div class="card wide"><h2>All rows (click a header to sort)</h2><div class="tbl"><table id="tbl"></table></div></div>
+</main>
+<script>
+const DATA = /*__DATA__*/[];
+const C = getComputedStyle(document.documentElement), col = (v) => C.getPropertyValue(v).trim();
+const TIER = { reach: col('--reach'), target: col('--target'), safety: col('--safety'), '': col('--none') };
+Chart.defaults.color = col('--mute'); Chart.defaults.borderColor = col('--line');
+const $ = (id) => document.getElementById(id);
+const uniq = (k) => [...new Set(DATA.map((d) => d[k]).filter(Boolean))].sort();
+for (const k of ['status', 'category', 'source', 'resume']) for (const v of uniq(k)) $(k).add(new Option(v));
+const dates = DATA.map((d) => d.date).sort(); $('from').value = dates[0] || ''; $('to').value = dates.at(-1) || '';
+const count = (arr, f) => arr.reduce((m, d) => { const k = f(d) || '—'; m[k] = (m[k] || 0) + 1; return m; }, {});
+const avg = (a) => a.length ? a.reduce((s, x) => s + x, 0) / a.length : 0;
+const charts = {}; const chart = (id, cfg) => { charts[id]?.destroy(); charts[id] = new Chart($(id), cfg); };
+const map = L.map('map').setView([39, -96], 4);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+const layer = L.layerGroup().addTo(map);
+let sortKey = 'payMid', sortDir = -1;
+
+function filtered() {
+  const f = { from: $('from').value, to: $('to').value, status: $('status').value, tier: $('tier').value, category: $('category').value, source: $('source').value, resume: $('resume').value };
+  return DATA.filter((d) => (!f.from || d.date >= f.from) && (!f.to || d.date <= f.to) &&
+    ['status', 'tier', 'category', 'source', 'resume'].every((k) => !f[k] || d[k] === f[k]));
+}
+
+function render() {
+  const rows = filtered(), paid = rows.filter((d) => d.payMid != null);
+  const tiers = count(rows, (d) => d.tier);
+  const sf = rows.filter((d) => /san francisco|bay area|san jose|santa clara|mountain view|palo alto|san mateo|sunnyvale|menlo park|oakland|redwood/i.test(d.city + d.location)).length;
+  $('kpis').innerHTML = [
+    [rows.length, 'applications'], [`$${avg(paid.map((d) => d.payMid)).toFixed(0)}/hr`, 'avg pay'],
+    [`${Math.round(100 * (tiers.reach || 0) / (rows.length || 1))}%`, 'reach'], [`${Math.round(100 * (tiers.safety || 0) / (rows.length || 1))}%`, 'safety'],
+    [`${Math.round(100 * sf / (rows.length || 1))}%`, 'Bay Area'], [rows.filter((d) => /Interview|Offer|Responded|Assessment/.test(d.status)).length, 'responses'],
+  ].map(([b, s]) => `<div class="kpi"><b>${b}</b><span>${s}</span></div>`).join('');
+
+  layer.clearLayers();
+  const jitter = () => (Math.random() - 0.5) * 0.08;
+  for (const d of rows) if (d.lat != null) L.circleMarker([d.lat + jitter(), d.lon + jitter()], { radius: 4 + (d.payMid || 20) / 8, color: TIER[d.tier] || TIER[''], fillOpacity: 0.55, weight: 1 })
+    .bindPopup(`<b>${d.company}</b><br>${d.role}<br>${d.location || d.city}<br>${d.payMid ? '$' + d.payMid + '/hr' + (d.payEstimated ? ' (est)' : '') : ''} · ${d.tier} · ${d.status}`).addTo(layer);
+
+  const order = ['reach', 'target', 'safety', '—'];
+  chart('cTier', { type: 'doughnut', data: { labels: order, datasets: [{ data: order.map((t) => tiers[t] || 0), backgroundColor: order.map((t) => TIER[t === '—' ? '' : t]) }] } });
+
+  const wk = (s) => { const d = new Date(s); d.setDate(d.getDate() - d.getDay()); return d.toISOString().slice(0, 10); };
+  const weeks = {}; for (const d of rows) { const w = wk(d.date); weeks[w] ??= { reach: 0, target: 0, safety: 0, '': 0 }; weeks[w][d.tier || '']++; }
+  const wkeys = Object.keys(weeks).sort();
+  chart('cTime', { type: 'bar', data: { labels: wkeys, datasets: ['reach', 'target', 'safety', ''].map((t) => ({ label: t || 'unknown', data: wkeys.map((w) => weeks[w][t]), backgroundColor: TIER[t] })) }, options: { scales: { x: { stacked: true }, y: { stacked: true } } } });
+
+  chart('cPayTier', { type: 'bar', data: { labels: order.slice(0, 3), datasets: [{ data: order.slice(0, 3).map((t) => avg(paid.filter((d) => d.tier === t).map((d) => d.payMid)).toFixed(1)), backgroundColor: order.slice(0, 3).map((t) => TIER[t]) }] }, options: { plugins: { legend: { display: false } } } });
+
+  const bar = (id, obj, n = 12) => { const e = Object.entries(obj).sort((a, b) => b[1] - a[1]).slice(0, n);
+    chart(id, { type: 'bar', data: { labels: e.map((x) => x[0]), datasets: [{ data: e.map((x) => x[1]), backgroundColor: col('--target') }] }, options: { indexAxis: 'y', plugins: { legend: { display: false } } } }); };
+  bar('cState', count(rows, (d) => d.remote ? 'Remote' : d.state || d.country));
+  bar('cCat', count(rows, (d) => d.category));
+  bar('cStatus', count(rows, (d) => d.status));
+
+  const byPay = [...paid].sort((a, b) => b.payMid - a.payMid);
+  chart('cPay', { type: 'bar', data: { labels: byPay.map((d) => d.company), datasets: [{ data: byPay.map((d) => d.payMid),
+    backgroundColor: byPay.map((d) => d.payEstimated ? 'transparent' : TIER[d.tier] || TIER['']), borderColor: byPay.map((d) => TIER[d.tier] || TIER['']), borderWidth: 1 }] },
+    options: { plugins: { legend: { display: false }, tooltip: { callbacks: { title: (i) => byPay[i[0].dataIndex].company + ' — ' + byPay[i[0].dataIndex].role } } }, scales: { x: { ticks: { autoSkip: false, maxRotation: 90, font: { size: 9 } } } } } });
+
+  const cols = ['date', 'company', 'role', 'tier', 'location', 'payMid', 'status', 'resume', 'category'];
+  const sorted = [...rows].sort((a, b) => ((a[sortKey] ?? -1) > (b[sortKey] ?? -1) ? 1 : -1) * sortDir);
+  $('tbl').innerHTML = `<tr>${cols.map((c) => `<th data-k="${c}">${c === 'payMid' ? '$/hr' : c}${c === sortKey ? (sortDir > 0 ? ' ▲' : ' ▼') : ''}</th>`).join('')}</tr>` +
+    sorted.map((d) => `<tr>${cols.map((c) => c === 'tier' ? `<td><span class="pill" style="background:${TIER[d.tier] || TIER['']}">${d.tier || '?'}</span></td>`
+      : c === 'company' && d.url ? `<td><a href="${d.url}" target="_blank" rel="noopener">${d.company}</a></td>`
+      : `<td>${d[c] ?? ''}${c === 'payMid' && d.payEstimated ? ' ~' : ''}</td>`).join('')}</tr>`).join('');
+  for (const th of $('tbl').querySelectorAll('th')) th.onclick = () => { sortDir = sortKey === th.dataset.k ? -sortDir : -1; sortKey = th.dataset.k; render(); };
+}
+for (const id of ['from', 'to', 'status', 'tier', 'category', 'source', 'resume']) $(id).onchange = render;
+render();
+</script></body></html>
