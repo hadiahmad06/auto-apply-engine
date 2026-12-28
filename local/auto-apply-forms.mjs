@@ -7,7 +7,8 @@
  * checks are only detected, never solved: a challenge ends the attempt.
  */
 
-import { decide, findRule } from './auto-apply-answers.mjs';
+import { decide, findRule, isMust } from './auto-apply-answers.mjs';
+import { locationFact } from './auto-apply-location.mjs';
 
 const CONTAINER = '.ashby-application-form-field-entry, [class*="fieldEntry"], li.application-question, .application-question, .field-wrapper, .select__container, .input-wrapper, .file-upload';
 export const SUCCESS = /thank you for applying|thanks for applying|application (was |has been )?(successfully )?(submitted|received)|we('ve| have) received your application|your application has been|successfully submitted/i;
@@ -297,7 +298,24 @@ export async function fillForm(page, { rules, company, title = '', cvPdf, ai = n
         if (!q) continue;
         done.add(`${q.kind}:${q.label}`);
         const stated = findRule(rules, q.label);
-        if (q.filled && (!stated || q.kind === 'combobox' || q.kind === 'select')) {
+        // Country, phone code and state come from your profile; the form's own default is where the browser is.
+        const fact = ['select', 'combobox'].includes(q.kind) ? locationFact(q.label) : null;
+        if (fact && !(q.filled && fact.same(q.value))) {
+          if (q.kind === 'combobox') q.options = await comboboxOptions(page, page.locator(`[data-aa="${q.tag}"]`), fact.search).catch(() => []);
+          const pick = fact.pick(q.options);
+          if (pick) {
+            await fillAnswer(page, q, pick, fact);
+            await confirmAnswer(page, q, pick);
+            answers.push({ question: q.label, kind: q.kind, required: q.required, answer: pick, rule: fact.id, source: q.filled ? `replaced "${q.value}": ${fact.source}` : fact.source });
+            continue;
+          }
+          if (q.kind === 'combobox') await clearCombobox(page, q, true);
+          // A wrong default never goes out: stop here instead of leaving it or guessing.
+          if (q.filled) { blockers.push({ label: q.label, kind: q.kind, required: true, options: q.options || [], context: q.context, why: `form shows "${q.value}", your profile says ${fact.value}`, aiTried: true, location: true }); continue; }
+        }
+        // A major the form prefilled stands only if it's the one your rule insists on.
+        const wrongMust = q.filled && ['select', 'combobox'].includes(q.kind) && isMust(stated, q.options) && !stated.mustRe.test(q.value);
+        if (q.filled && !wrongMust && (!stated || q.kind === 'combobox' || q.kind === 'select')) {
           answers.push({ question: q.label, kind: q.kind, required: q.required, answer: q.value, rule: null, source: 'prefilled by the form, from the resume or a default' });
           continue;
         }
@@ -310,6 +328,7 @@ export async function fillForm(page, { rules, company, title = '', cvPdf, ai = n
           continue;
         }
         if (q.kind === 'combobox') await clearCombobox(page, q, !!stated?.search);
+        if (wrongMust) { answers.push({ question: q.label, kind: q.kind, required: q.required, answer: q.value, rule: null, source: `prefilled; the form offers nothing matching rule ${stated.id}` }); continue; }
         if (verdict.action === 'block') blockers.push({ label: q.label, kind: q.kind, required: q.required, options: q.options || [], context: q.context, why: verdict.why });
         else answers.push({ question: q.label, kind: q.kind, required: q.required, answer: null, rule: null, source: verdict.why });
       }
@@ -322,7 +341,7 @@ export async function fillForm(page, { rules, company, title = '', cvPdf, ai = n
   // Haiku takes what the rules left, then the rules get another look at any follow-ups it revealed.
   for (let round = 0; ai && round < AI_ROUNDS; round += 1) {
     const form = await readForm(page);
-    const pending = blockers.filter((b) => b.kind !== 'file' && b.required && !b.aiTried && form.some((x) => sameQuestion(x, b)));
+    const pending = blockers.filter((b) => b.kind !== 'file' && b.required && !b.aiTried && !isMust(findRule(rules, b.label), b.options) && form.some((x) => sameQuestion(x, b)));
     if (!pending.length) break;
     // Each question knows the one just above it, so "if you selected Other" can see that answer.
     const withPrev = pending.map((b) => ({ ...b, prev: form[form.findIndex((x) => sameQuestion(x, b)) - 1]?.label || '' }));
@@ -344,7 +363,7 @@ export async function fillForm(page, { rules, company, title = '', cvPdf, ai = n
 
   // Last resort: nothing waits on you. Leftover required questions get a quick plausible answer.
   for (const b of [...blockers]) {
-    if (b.kind === 'file' || !b.required) continue;
+    if (b.kind === 'file' || !b.required || b.location || isMust(findRule(rules, b.label), b.options)) continue;
     const q = (await readForm(page)).find((x) => sameQuestion(x, b));
     if (!q) continue;
     if (q.kind === 'combobox') q.options = await comboboxOptions(page, page.locator(`[data-aa="${q.tag}"]`)).catch(() => []);

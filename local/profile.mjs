@@ -3,6 +3,7 @@
  * config/profile.yml so none of them live in code.
  *
  *   candidate.full_name, phone, email, linkedin, portfolio_url  → resume header, prompts
+ *   location.country, timezone → country, phone code and dates on forms (auto-apply-location.mjs)
  *   auto_apply.availability   → start/end dates per term ({term_range} in answers.yml)
  *   auto_apply.portfolio      → {portfolio} link per role type (hardware / software / default)
  *   auto_apply.bold_terms     → terms bolded on the resume when a bullet contains them
@@ -25,6 +26,7 @@ export function loadProfile() {
     const url = (v) => (v && !/^https?:\/\//.test(v) ? `https://${v}` : v || '');
     cached = {
       candidate: c,
+      location: doc.location ?? {},
       name: c.full_name || 'the candidate',
       fileStem: `${(c.full_name || 'Candidate').trim().replace(/[^A-Za-z0-9]+/g, '_')}_Resume`,
       terms: Object.fromEntries(Object.entries(DEFAULT_TERMS).map(([k, d]) => [k, a.availability?.[k] ?? d])),

@@ -24,7 +24,7 @@ import { freshLaunchOptions } from '../apply-scope.mjs';
 import { getCareerOpsRoot } from '../path-resolver.mjs';
 import { makeAnswerer } from './auto-apply-ai.mjs';
 import { loadRules } from './auto-apply-answers.mjs';
-import { quietly, say, setProgressRoot } from './auto-apply-human.mjs';
+import { clearLive, quietly, say, setLive, setProgressRoot } from './auto-apply-human.mjs';
 import { loadProfile } from './profile.mjs';
 import { drive, isWorkday } from './auto-apply-workday.mjs';
 
@@ -39,7 +39,7 @@ const flag = (name) => args.includes(name);
 const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
 const url = args.find((a) => /^https?:\/\//.test(a));
 if (!url || !isWorkday(url)) {
-  console.error('Usage: node local/workday-try.mjs <workday-posting-url> [--company Name] [--title Role] [--cv file.pdf] [--record dir] [--no-tracker] [--stop-at-review] [--no-ai] [--submit]');
+  console.error('Usage: node local/workday-try.mjs <workday-posting-url> [--company Name] [--title Role] [--cv file.pdf] [--record dir] [--no-tracker] [--stop-at-review] [--no-ai] [--goal-resume] [--submit]');
   process.exit(2);
 }
 
@@ -87,19 +87,23 @@ const recordDir = opt('--record') ? resolve(opt('--record')) : join(DIR, 'record
 mkdirSync(recordDir, { recursive: true });
 const record = {
   company, role: opt('--title') || '', url, ats: 'workday', dryRun: flag('--stop-at-review'), pid: process.pid,
-  resume: cvPdf, startedAt: new Date().toISOString(), outcome: 'started', answers: [], blockers: [],
+  resume: cvPdf, goalResume: flag('--goal-resume'), startedAt: new Date().toISOString(), outcome: 'started', answers: [], blockers: [],
 };
 const save = () => writeFileSync(join(recordDir, 'record.json'), JSON.stringify(record, null, 2));
 
 save();
 // A new window takes focus, so it opens only while nothing else has your attention.
 const who = `${company} (${tenant}) ${process.pid}`;
+const label = opt('--title') ? `${company} · ${opt('--title').slice(0, 40)}` : company;
+setLive({ company, title: opt('--title') || '', label, state: 'opening', step: '' });
 say(`Workday: ${company} waiting to open its window...`);
 const { browser, context, page } = await quietly(ROOT, `opening ${who}`, async () => {
   const b = await chromium.launch(freshLaunchOptions({ headless: false }));
   // Cookies only. Restoring saved local storage makes Playwright open a blank tab for
   // every employer site it has seen, which flashes through them and takes your focus.
-  const c = await b.newContext();
+  // viewport: null draws the page at the real window size. Playwright's fixed 1280x720
+  // default leaves a strip around the page and breaks captcha grids (columns vanish).
+  const c = await b.newContext({ viewport: null });
   try { await c.addCookies(JSON.parse(readFileSync(STATE, 'utf8')).cookies || []); } catch { /* none saved yet */ }
   return { browser: b, context: c, page: await c.newPage() };
 });
@@ -126,6 +130,10 @@ async function keepCookies() {
   } catch { /* browser already closed */ }
 }
 const cookieTimer = setInterval(keepCookies, 15000);
+// Stopping the run (q, Ctrl+C, a closed terminal) kills this window too. Remember it,
+// so the closed window is filed as "stopped", never as your decision not to send.
+let stopping = false;
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { stopping = true; });
 
 try {
   say(`Workday try: ${url}\n  resume: ${cvPdf || 'none found (pass --cv)'}\n  record: ${recordDir}`);
@@ -133,7 +141,7 @@ try {
   let ai = null;
   const result = await drive(page, {
     url, root: ROOT, rules, company, cvPdf, recordDir, dryRun: !flag('--submit'), who, title: opt('--title') || '',
-    label: opt('--title') ? `${company} · ${opt('--title').slice(0, 40)}` : company,
+    label,
     // Without --submit it waits at Review for you to click Submit, up to 20 minutes once
     // it has your attention. Waiting for other windows doesn't count.
     reviewWaitMs: flag('--stop-at-review') ? 0 : 20 * 60 * 1000,
@@ -155,6 +163,10 @@ try {
   await page.screenshot({ path: join(recordDir, 'error.png'), fullPage: true }).catch(() => {});
 } finally {
   clearInterval(cookieTimer);
+  if (stopping && !['sent', 'already-applied', 'closed', 'unconfirmed'].includes(record.outcome)) {
+    record.outcome = 'stopped';
+    record.evidence = 'The run was stopped before this one was sent';
+  }
   record.finishedAt = new Date().toISOString();
   save();
   await keepCookies();
@@ -162,4 +174,5 @@ try {
   say(`\nOutcome: ${record.outcome}${record.evidence ? ` — ${record.evidence}` : ''}\nAnswered ${answered} fields. Record: ${recordDir}`);
   if (record.tracker) say(record.tracker === 'added' ? `Added to the tracker as Applied: ${company}, ${record.title}.` : 'Could not add it to the tracker; add it by hand.');
   await browser.close().catch(() => {});
+  clearLive();
 }

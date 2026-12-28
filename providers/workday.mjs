@@ -12,6 +12,7 @@
 // and omitted for the unbounded "30+ Days Ago" form.
 
 import { BROWSER_LIKE_USER_AGENT, createKeyedLimiter, fetchJsonWithRetry, isRetryableError, sleep } from './_http.mjs';
+import { h2FetchJson, isWorkdayHost } from './_h2-fetch.mjs';
 
 // Why one paginated pass (the unfaceted root crawl, or one facet-split slice)
 // stopped. COMPLETE covers both "ran out of pages" and "hit the offset
@@ -175,7 +176,19 @@ function wdFetchJson(ctx, url, opts, policy = RETRY_POLICY) {
       // Re-checked before every attempt: a retry waiting out its backoff must not
       // send once another tenant has opened the breaker.
       const guarded = Object.create(ctx);
-      guarded.fetchJson = (u, o) => (breaker.open ? Promise.reject(breakerError()) : ctx.fetchJson(u, o));
+      guarded.fetchJson = async (u, o) => {
+        if (breaker.open) throw breakerError();
+        try {
+          return await ctx.fetchJson(u, o);
+        } catch (err) {
+          // Workday's WAF 429s Node's HTTP/1.1 client but not HTTP/2: retry once
+          // over HTTP/2 before treating it as a rate limit (see _h2-fetch.mjs).
+          // Only on the real transport: a test's mock fetchJson keeps its 429s.
+          const h2 = ctx.h2FetchJson ?? (ctx.transport === 'http' ? h2FetchJson : null);
+          if (!h2 || err?.status !== 429 || !isWorkdayHost(u)) throw err;
+          return h2(u, o);
+        }
+      };
       const isRetryable = (e) => !e?.workdayBreakerOpen && isRetryableError(e);
       const out = await fetchJsonWithRetry(guarded, url, opts, { isRetryable, ...policy, retryBudget: state });
       breaker.hosts.clear();
@@ -1028,7 +1041,11 @@ export default {
         referer: `${ep.jobBase}/`,
       },
     };
-    const makeBody = (offset, appliedFacets) => JSON.stringify({ limit: PAGE_SIZE, offset, searchText: '', appliedFacets });
+    // Optional `search_text` on the entry: Workday's own keyword search, so a
+    // board with thousands of postings returns only the matching few pages
+    // (e.g. "intern") instead of being paged end to end into its WAF.
+    const searchText = typeof entry?.search_text === 'string' ? entry.search_text : '';
+    const makeBody = (offset, appliedFacets) => JSON.stringify({ limit: PAGE_SIZE, offset, searchText, appliedFacets });
     const sinceMs = typeof ctx?.sinceMs === 'number' ? ctx.sinceMs : null;
     const maxPages = resolveMaxPages(entry);
 

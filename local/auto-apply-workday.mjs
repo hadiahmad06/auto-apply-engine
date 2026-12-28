@@ -16,8 +16,9 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { decide, findRule } from './auto-apply-answers.mjs';
+import { decide, findRule, isMust, pickRanked } from './auto-apply-answers.mjs';
 import { DECLINE, fallbackValue } from './auto-apply-forms.mjs';
+import { foreignCountryIn, home, locationFact } from './auto-apply-location.mjs';
 import { hasMailAccess, isPaused, setHold, someoneElseHasYou, markWorkdayUsed, newWorkdayVerification, notify, releaseTurn, say, touchTurn, tryTakeTurn, turnOwner, workdayMailBaseline } from './auto-apply-human.mjs';
 import { clearClipboard, copyPassword, hasPassword, newPassword, resetPassword } from './workday-password.mjs';
 
@@ -97,6 +98,8 @@ function classifyInPage(successSource) {
     .map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 5);
   const out = (state) => ({ state, step, errors });
   if (shown('[data-automation-id="cloudflare_error"]') || /^(security check|just a moment|attention required)/i.test(document.title) || /verify you are (a )?human|checking your browser/i.test(text.slice(0, 600))) return out('bot-check');
+  // Workday's own outage page (community.workday.com/maintenance-page): nothing to do until it's back.
+  if (/maintenance-page/i.test(location.href) || /workday is currently unavailable|experiencing a service interruption/i.test(text)) return out('unavailable');
   if (new RegExp(successSource, 'i').test(text) && !/review/i.test(step)) return out('submitted');
   if (/you applied for this job on/i.test(text) || shown('[data-automation-id="viewButton"]')) return out('applied');
   if (shown('[data-automation-id="errorContainer"]') || /page you are looking for doesn'?t exist|no longer (accepting|available)/i.test(text)) return out('closed');
@@ -432,6 +435,76 @@ export async function fillField(page, q, value) {
   }
 }
 
+const chipsIn = (page, q) => page.locator('[data-automation-id^="formField"]').filter({ has: at(page, q.tag) }).last().locator('[data-automation-id="selectedItem"]');
+const chipTexts = async (page, q) => (await chipsIn(page, q).allInnerTexts()).map(clean).filter(Boolean);
+async function dropChips(page, q, keep) {
+  const texts = (await chipsIn(page, q).allInnerTexts()).map(clean);
+  for (let i = texts.length - 1; i >= 0; i -= 1) {
+    if (!keep(texts[i])) { await chipsIn(page, q).nth(i).locator('[data-automation-id="DELETE_charm"]').click().catch(() => {}); await page.waitForTimeout(300); }
+  }
+}
+
+/** Searches a prompt and waits for what it does: new choices, or a lone match Workday picks by itself. */
+async function searchPrompt(page, q, text) {
+  await closePopups(page);
+  const input = at(page, q.tag);
+  await input.click();
+  await page.waitForTimeout(600);
+  const before = (await visibleOptions(page)).join('|');
+  const chips = (await chipTexts(page, q)).join('|');
+  await input.fill(text);
+  await input.press('Enter');
+  // Up to 8 s: on a slow connection an early look sees nothing and the next search piles on.
+  for (let i = 0; i < 20; i += 1) {
+    await page.waitForTimeout(400);
+    if ((await chipTexts(page, q)).join('|') !== chips) break;
+    const now = await visibleOptions(page);
+    if (now.length && (now.join('|') !== before || now.some((o) => norm(o).includes(norm(text))))) { await page.waitForTimeout(400); break; }
+  }
+  return visibleOptions(page);
+}
+
+/**
+ * Answers a search prompt from a `must` rule (your major). Takes the best option matching
+ * `must`; only when no search finds one does the rest of the choose list count. Every other
+ * selection is removed, apart from the ones choose_all allows beside it.
+ */
+export async function setMust(page, q, rule) {
+  const literal = rule.choose.filter((c) => /^\^[\w &]+\$$/.test(c)).map((c) => c.slice(1, -1));
+  const must = (t) => rule.mustRe.test(t);
+  const any = (t) => rule.chooseRe.some((re) => re.test(t));
+  const ideal = literal.find(must);
+  const original = await chipTexts(page, q);
+  // Keeps the best selection, plus what choose_all allows beside it; removes everything else.
+  const finish = async () => {
+    await closePopups(page);
+    await at(page, q.tag).fill('').catch(() => {});
+    const top = pickRanked(rule, await chipTexts(page, q));
+    await dropChips(page, q, (t) => t === top || (top && must(top) && rule.chooseAllRe.some((re) => re.test(t))));
+    await at(page, q.tag).blur().catch(() => {});
+    return (await chipTexts(page, q)).join(', ') || null;
+  };
+  // Already as good as plain "Electrical Engineering", or better (a combined major).
+  if (original.some((t) => must(t) && (!ideal || pickRanked(rule, [t, ideal]) === t))) return finish();
+  for (const [ok, searches] of [[must, [...literal.filter(must), rule.search]], [any, literal.filter((l) => !must(l))]]) {
+    // Nothing better on offer: an earlier answer from the choose list stays.
+    if (ok === any && original.some(any)) return finish();
+    for (const search of [...new Set(searches.filter(Boolean))]) {
+      const options = await searchPrompt(page, q, search);
+      const picked = async () => (await chipTexts(page, q)).some((t) => ok(t) && !original.includes(t));
+      if (!(await picked())) {
+        const best = pickRanked(rule, options.filter(ok));
+        if (best && !original.includes(best)) { await clickOption(page, best); await page.waitForTimeout(900); }
+      }
+      if (await picked()) return finish();
+      // Workday picked something else by itself: take it off before searching again.
+      await closePopups(page);
+      await dropChips(page, q, (t) => original.includes(t));
+    }
+  }
+  return finish();
+}
+
 /** Reads the field back. A select or prompt whose answer didn't stick throws. */
 async function confirmField(page, q, value) {
   if (!['select', 'combobox', 'text', 'textarea'].includes(q.kind)) return;
@@ -516,6 +589,22 @@ async function fillEntry(page, sectionName, values, log) {
     const value = ruled ? rule.answer : values[key];
     if (value === null || value === undefined || value === '') continue;
     const fresh = (await readPage(page)).find((x) => x.section === sectionName && x.label === q.label && x.kind === q.kind);
+    if (fresh && isMust(rule) && ['combobox', 'select'].includes(fresh.kind)) {
+      // Your major is never inherited from an earlier application or left to the first search hit.
+      try {
+        let pick = null;
+        if (fresh.kind === 'combobox') pick = await setMust(page, fresh, rule);
+        else {
+          pick = pickRanked(rule, await optionsOf(page, fresh));
+          if (pick) await fillField(page, fresh, pick); else await closePopups(page);
+        }
+        log.push({ question: `${sectionName}: ${q.label}`, kind: q.kind, answer: pick, rule: rule.id, source: pick ? `${fresh.filled && pick !== fresh.value ? `replaced "${fresh.value}": ` : ''}${rule.source || ''}` : `no option matched rule ${rule.id}` });
+      } catch (err) {
+        await closePopups(page);
+        log.push({ question: `${sectionName}: ${q.label}`, kind: q.kind, answer: null, source: `failed: ${err.message.split('\n')[0]}` });
+      }
+      continue;
+    }
     // Entries kept from an earlier application keep what they say; only empty fields get filled.
     if (!fresh || fresh.filled) continue;
     try {
@@ -646,15 +735,71 @@ const DEMOGRAPHIC = /\b(gender|sex|race|ethnic\w*|hispanic|latin[oax]|veteran|di
 const GRAD_DATE = /graduat|degree complet|completion date|expected (end|finish|completion)|date of (degree|completion)/i;
 const sameDate = (a, b) => { const x = dateParts(a); const y = dateParts(b); return !!x && !!y && x.year === y.year && x.month === y.month; };
 
-const todayMdy = () => { const d = new Date(); return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}/${d.getFullYear()}`; };
+// Today where you live, not where the laptop is: a day ahead abroad would be a future date at home.
+const todayMdy = () => new Intl.DateTimeFormat('en-US', { timeZone: home().timezone, month: '2-digit', day: '2-digit', year: 'numeric' }).format(new Date());
+
+const isEntry = (q) => /^(work experience|education|websites?|certifications?|languages?)\s*\d*$/i.test(q.section);
+
+/** Picks the profile's answer for one country, phone-code or state field. */
+async function setLocationField(page, q, fact) {
+  if (q.kind === 'text') { await fillField(page, q, fact.value); return; }
+  let pick = fact.pick(await optionsOf(page, q, fact.search));
+  if (!pick && q.kind === 'select') {
+    // A long list may draw only the rows near the current value; typing jumps to ours.
+    await page.keyboard.type(fact.search, { delay: 40 });
+    await page.waitForTimeout(700);
+    pick = fact.pick(await visibleOptions(page));
+  }
+  if (pick) await clickOption(page, pick);
+  // Workday redraws the address and name fields for the new country.
+  await page.waitForTimeout(1500);
+  await closePopups(page);
+  if (q.kind !== 'combobox') return;
+  // Drop the default's chip if picking ours didn't replace it.
+  const chips = page.locator('[data-automation-id^="formField"]').filter({ has: at(page, q.tag) }).last().locator('[data-automation-id="selectedItem"]');
+  const texts = (await chips.allInnerTexts()).map(clean);
+  if (!texts.some(fact.same)) return;
+  for (let i = texts.length - 1; i >= 0; i -= 1) {
+    if (!fact.same(texts[i])) await chips.nth(i).locator('[data-automation-id="DELETE_charm"]').click().catch(() => {});
+  }
+  await page.waitForTimeout(300);
+}
+
+/**
+ * Country, then phone code, then state, all from config/profile.yml. Workday preselects
+ * the country your browser is in, so its default never stands. Returns the fields that
+ * still disagree; those stop the application instead of going out wrong.
+ */
+export async function setHomeLocation(page, log, step) {
+  const order = ['profile_country', 'profile_phone_country', 'profile_state'];
+  const wrong = [];
+  for (const id of order) {
+    const find = async () => (await readPage(page)).find((q) => ['select', 'combobox', 'text'].includes(q.kind) && !isEntry(q) && locationFact(q.label)?.id === id);
+    let q = await find();
+    if (!q) continue;
+    const fact = locationFact(q.label);
+    const was = q.value;
+    let why = '';
+    for (let attempt = 0; attempt < 2 && q && !fact.same(q.value); attempt += 1) {
+      try { await setLocationField(page, q, fact); } catch (err) { why = err.message.split('\n')[0]; await closePopups(page); }
+      q = await find();
+    }
+    if (!q) continue;
+    if (fact.same(q.value)) {
+      log.push({ question: q.label, kind: q.kind, required: q.required, answer: q.value, rule: id, source: was && was !== q.value ? `replaced "${was}": ${fact.source}` : fact.source, step });
+    } else if (q.filled || q.required) wrong.push({ ...q, required: true, why: `form shows "${q.value || 'nothing'}", your profile says ${fact.value}${why ? ` (${why})` : ''}` });
+  }
+  return wrong;
+}
 
 /**
  * Fills everything on the current page that the rules, Haiku or the fallback can
  * answer. Entry sections (Work Experience N, Education N) are fillExperience's job.
  */
 export async function fillPage(page, { rules, company, title, ai = null, step, name }, log) {
-  const isEntry = (q) => /^(work experience|education|websites?|certifications?|languages?)\s*\d*$/i.test(q.section);
   const done = new Set();
+  // First, because changing the country redraws the fields below it.
+  await setHomeLocation(page, log, step);
   const blockers = [];
 
   const answerOne = async (q, value, rule, source) => {
@@ -665,7 +810,7 @@ export async function fillPage(page, { rules, company, title, ai = null, step, n
   };
 
   for (let pass = 0; pass < 3; pass += 1) {
-    const questions = (await readPage(page)).filter((q) => q.kind !== 'file' && !isEntry(q) && !done.has(`${q.kind}:${q.label}`));
+    const questions = (await readPage(page)).filter((q) => q.kind !== 'file' && !isEntry(q) && !locationFact(q.label) && !done.has(`${q.kind}:${q.label}`));
     if (!questions.length) break;
     for (const listed of questions) {
       const q = (await readPage(page)).find((x) => x.kind === listed.kind && x.label === listed.label && x.section === listed.section);
@@ -674,6 +819,12 @@ export async function fillPage(page, { rules, company, title, ai = null, step, n
       const stated = findRule(rules, q.label);
       const gradRule = q.kind === 'date' && GRAD_DATE.test(q.label) ? rules.find((r) => r.id === 'graduation') : null;
       try {
+        if (q.kind === 'combobox' && isMust(stated)) {
+          const pick = await setMust(page, q, stated);
+          if (pick) log.push({ question: q.label, kind: q.kind, required: q.required, answer: pick, rule: stated.id, source: `${q.filled && pick !== q.value ? `replaced "${q.value}": ` : ''}${stated.source || ''}`, step });
+          else blockers.push({ ...q, filled: false, why: `no option matched rule ${stated.id}` });
+          continue;
+        }
         if (q.filled) {
           // What a draft or Workday put there stands, unless your rules say something else.
           let fix = null;
@@ -718,7 +869,7 @@ export async function fillPage(page, { rules, company, title, ai = null, step, n
   }
 
   if (ai) {
-    const pending = blockers.filter((b) => b.required && !DEMOGRAPHIC.test(b.label));
+    const pending = blockers.filter((b) => b.required && !DEMOGRAPHIC.test(b.label) && !isMust(findRule(rules, b.label), b.options));
     if (pending.length) {
       const results = await ai(pending.map((b) => ({ label: b.label, kind: b.kind === 'date' ? 'text' : b.kind, required: true, options: b.options || [], context: b.section })), log.filter((a) => a.answer));
       for (const [i, b] of pending.entries()) {
@@ -742,7 +893,7 @@ export async function fillPage(page, { rules, company, title, ai = null, step, n
     if (!q || q.filled) { blockers.splice(blockers.indexOf(b), 1); continue; }
     try {
       // No guessed dates: today's date is never a safe stand-in for a fact.
-      if (q.kind === 'date') continue;
+      if (q.kind === 'date' || isMust(findRule(rules, q.label), b.options)) continue;
       if (q.kind === 'select' || q.kind === 'combobox') q.options = await optionsOf(page, q);
       // Demographics: decline if the form offers a way to, otherwise leave it for you.
       const value = DEMOGRAPHIC.test(q.label) ? ((q.options || []).find((o) => DECLINE.test(o)) ?? null) : fallbackValue(q);
@@ -751,7 +902,8 @@ export async function fillPage(page, { rules, company, title, ai = null, step, n
       blockers.splice(blockers.indexOf(b), 1);
     } catch { await closePopups(page); }
   }
-  return blockers;
+  // Checked again last: nothing filled above may have put the form's default back.
+  return [...blockers, ...await setHomeLocation(page, [], step)];
 }
 
 // ── The driver ───────────────────────────────────────────────────────────────
@@ -840,6 +992,9 @@ export async function drive(page, ctx) {
   let promptedKey = '';
   let reviewSince = 0;
   let mailCheckedKey = '';
+  let fixingCountry = '';
+  let countryFixed = false;
+  let backs = 0;
   let queuedSaid = false;
   const visits = {};
   let started = Date.now();
@@ -959,6 +1114,9 @@ export async function drive(page, ctx) {
 
       case 'closed':
         return done('closed', 'Workday says the posting does not exist');
+      case 'unavailable':
+        await snapshot(page, recordDir, 'unavailable', { html: true });
+        return done('unavailable', 'Workday is down for maintenance');
       case 'applied':
         // Reached after Review means you just submitted it; otherwise it was an earlier application.
         if (reviewSince || submitted) return done('sent', `${dryRun ? 'Submitted by you. ' : ''}Workday shows the application as applied`);
@@ -1168,6 +1326,14 @@ export async function drive(page, ctx) {
       case 'wizard': {
         // You went back from Review to change something: hands off, it's yours.
         if (reviewSince) break;
+        // Going back from Review to correct the country saved in an older draft.
+        if (fixingCountry && !/my information/i.test(s.step)) {
+          if (++backs > 8) return done('form-error', `Could not get back to My Information to replace "${fixingCountry}"`);
+          await press(page, '[data-automation-id="pageFooterBackButton"]');
+          await page.waitForTimeout(1500);
+          break;
+        }
+        fixingCountry = '';
         visits[s.step] = (visits[s.step] || 0) + 1;
         if (visits[s.step] > 3) {
           const errors = s.errors.length ? s.errors : (await readPage(page)).filter((q) => q.required && !q.filled && q.kind !== 'file').map((q) => `${q.section ? `${q.section}: ` : ''}${q.label} is empty`);
@@ -1194,8 +1360,22 @@ export async function drive(page, ctx) {
         break;
       }
 
-      case 'review':
+      case 'review': {
         if (entered) await snapshot(page, recordDir, 'review');
+        // A draft from an earlier run can resume past My Information with the wrong country saved.
+        const review = await page.locator('body').innerText().catch(() => '');
+        const address = /^\s*Address\s*$([\s\S]*?)^\s*(?:Phone|Email Address|My Experience)\s*$/m.exec(review)?.[1] || '';
+        const foreign = reviewSince || submitted ? '' : foreignCountryIn(address);
+        if (foreign) {
+          if (countryFixed) return done('form-error', `Review still shows "${foreign}" as your country; your profile says ${home().country}`);
+          countryFixed = true;
+          fixingCountry = foreign;
+          for (const k of Object.keys(visits)) delete visits[k];
+          io.say(`    ${label}: Review shows ${foreign}; going back to set ${home().country}.`);
+          await press(page, '[data-automation-id="pageFooterBackButton"]');
+          await page.waitForTimeout(1500);
+          break;
+        }
         if (dryRun) {
           // Your call: the window comes forward and waits for you to click Submit.
           if (!ctx.reviewWaitMs) return done('review', 'Stopped at Review; nothing submitted');
@@ -1218,13 +1398,16 @@ export async function drive(page, ctx) {
         submittedAt = Date.now();
         await press(page, `${NEXT.split(', ').map((x) => `${x}:has-text("Submit")`).join(', ')}, button:has-text("Submit")`);
         break;
+      }
 
       case 'other':
       case 'loading':
         otherTicks += 1;
         // Candidate Home, an activation page, a blank load: after ~12 s, go back to the posting.
-        // Not while you're mid-step (pasting a link or a password): then the page is yours for 2 min.
-        if (otherTicks >= (hasTurn && promptedKey ? 60 : 6)) {
+        // Not while you're opening an activation link or waiting on a reset email: then the page is yours for 2 min. A password
+        // prompt doesn't count: once you've signed in, an unknown page is just unknown, and holding
+        // it for 2 min also holds every other window still.
+        if (otherTicks >= (hasTurn && (promptedKey.endsWith('|verify') || (resetAsked && !resetDone)) ? 60 : 6)) {
           if (entered || otherTicks === 6) await snapshot(page, recordDir, `unknown-${s.state}`, { html: true });
           if (++reloads > 4) return done('lost', `Kept landing on pages it does not know (${page.url()})`);
           otherTicks = 0;
