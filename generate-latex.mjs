@@ -78,12 +78,13 @@ let resolvedEngineBin = null;
 /**
  * True when the source uses pdfTeX-only primitives and has no CJK text (which
  * needs XeTeX). Such a file builds on pdflatex and fails on tectonic.
+ * glyphtounicode and \pdfgentounicode don't count: compileLatexFile strips them for tectonic.
  * @param {string} content
  * @returns {boolean}
  */
 export function needsPdfTex(content) {
   if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(content)) return false;
-  return /\\pdfgentounicode|\{glyphtounicode\}|\\pdfmapfile|\\pdfcompresslevel|\btracking\s*=\s*true/.test(content);
+  return /\\pdfmapfile|\\pdfcompresslevel|\btracking\s*=\s*true/.test(content);
 }
 
 /**
@@ -100,7 +101,7 @@ export function resolveLatexEngine(content = '') {
     { name: 'tectonic', bin: 'tectonic' },
   ];
   const pdflatex = [{ name: 'pdflatex', bin: 'pdflatex' }];
-  // A template written for pdfTeX (glyphtounicode, microtype tracking) cannot build
+  // A template written for pdfTeX (microtype tracking) cannot build
   // on tectonic's XeTeX, so installing tectonic must not move it off pdflatex.
   const candidates = needsPdfTex(content) ? [...pdflatex, ...tectonic] : [...tectonic, ...pdflatex];
   for (const candidate of candidates) {
