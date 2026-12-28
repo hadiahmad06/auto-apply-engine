@@ -1,6 +1,7 @@
 // HTTP transport helpers shared across providers.
 // Files prefixed with _ are never loaded as providers by scan.mjs.
 
+import { h2FetchJson } from './_h2-fetch.mjs';
 import './_dns-cache.mjs'; // memoize dns.lookup process-wide (see that file)
 import { AsyncResource } from 'node:async_hooks';
 import { isIP } from 'node:net';
@@ -1139,6 +1140,9 @@ export function makeHttpCtx(observer) {
     fetchJson,
     fetchText,
     fetchResponse,
+    // Workday's WAF answers 429 to HTTP/1.1 only; workday.mjs retries through this
+    // once. Real transport only, so a stubbed ctx never reaches the network.
+    h2FetchJson,
     // The canonical posting-URL key, so a provider can deduplicate its own
     // results the way the tracker and scanner do. Handing it over through ctx
     // is what keeps the behaviour identical: `url-key.mjs` is dependency-free,

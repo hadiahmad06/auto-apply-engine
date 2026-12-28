@@ -14,7 +14,7 @@
 import { BROWSER_LIKE_USER_AGENT, createKeyedLimiter, fetchJsonWithRetry, isRetryableError, sleep, providerInfo } from './_http.mjs';
 import { markKeywordScope, markTruncated } from '../lib/board-truncation.mjs';
 import { currentAbortSignal } from './_connection-scope.mjs';
-import { h2FetchJson, isWorkdayHost } from './_h2-fetch.mjs';
+import { isWorkdayHost } from './_h2-fetch.mjs';
 
 // Why one paginated pass (the unfaceted root crawl, or one facet-split slice)
 // stopped. COMPLETE covers both "ran out of pages" and "hit the offset
@@ -189,8 +189,8 @@ function wdFetchJson(ctx, url, opts, policy = RETRY_POLICY) {
         } catch (err) {
           // Workday's WAF 429s Node's HTTP/1.1 client but not HTTP/2: retry once
           // over HTTP/2 before treating it as a rate limit (see _h2-fetch.mjs).
-          // Only on the real transport: a test's mock fetchJson keeps its 429s.
-          const h2 = ctx.h2FetchJson ?? (ctx.transport === 'http' ? h2FetchJson : null);
+          // makeHttpCtx() supplies it, so a test's mock ctx keeps its 429s.
+          const h2 = ctx.h2FetchJson;
           if (!h2 || err?.status !== 429 || !isWorkdayHost(u)) throw err;
           return h2(u, o);
         }
